@@ -25,6 +25,7 @@ const Prerenderer = @import("services/Prerenderer.zig");
 const StatusBar = @import("StatusBar.zig");
 const Selection = @import("Selection.zig");
 const time = @import("utilities/time.zig");
+const ScrollAnim = @import("utilities/ScrollAnim.zig");
 const fs = @import("utilities/fs.zig");
 
 pub const Event = union(enum) {
@@ -119,6 +120,7 @@ pub const Context = struct {
     status_path: []u8,
     outline: []const PdfHandler.OutlineEntry,
     cache: Cache,
+    render_costs: std.AutoHashMapUnmanaged(Cache.Key, usize) = .empty,
     reload_indicator_timer: ReloadIndicatorTimer,
     current_reload_indicator_state: ReloadIndicatorState,
     reload_indicator_active: bool,
@@ -158,6 +160,8 @@ pub const Context = struct {
     progress_since_ns: i64 = 0,
     // Stays until the next key or message instead of expiring.
     progress_sticky: bool = false,
+    scroll_anim: ScrollAnim = .{},
+    scroll_settled: ?i32 = null,
     search_hits: std.ArrayList(PdfHandler.SearchHit),
     search_needle: []u8,
     search_index: usize,
@@ -707,6 +711,7 @@ pub const Context = struct {
         self.paths.deinit(self.allocator);
         self.prerenderer.deinit();
         self.cache.deinit();
+        self.render_costs.deinit(self.allocator);
         self.document_handler.deinit();
         // Free every image this instance left in the terminal's store: the
         // library may start another reader in the same terminal right away.
@@ -801,7 +806,10 @@ pub const Context = struct {
             // A status message expires on its own, so while one is showing
             // the wait for events is a short poll instead of a blocking one.
             var first: ?Event = null;
-            if (self.progress_text != null and !self.progress_sticky) {
+            if (self.scroll_anim.active()) {
+                const wait = self.scroll_anim.last_ns + ScrollAnim.frame_ns - time.nowNs();
+                if (wait > 0) time.sleep(@intCast(wait));
+            } else if (self.progress_text != null and !self.progress_sticky) {
                 const deadline = self.progress_since_ns + progress_ttl_ns;
                 while (first == null and time.nowNs() < deadline) {
                     first = try loop.tryEvent();
@@ -823,7 +831,20 @@ pub const Context = struct {
             }
             if (self.progress_text != null and !self.progress_sticky and time.nowNs() >= self.progress_since_ns + progress_ttl_ns) self.progress_text = null;
 
+            var scrolled_from: ?[2]i32 = null;
+            if (self.scroll_anim.active()) {
+                const px = self.scroll_anim.step(time.nowNs());
+                if (px != 0) scrolled_from = self.scrollPosition();
+                self.document_handler.scrollY(@floatFromInt(px));
+                if (!self.scroll_anim.active()) had_event = true;
+            }
+
             try self.draw();
+
+            // Against the first or last page the rest of the scroll has nowhere to go.
+            if (scrolled_from) |from| {
+                if (std.mem.eql(i32, &from, &self.scrollPosition())) self.scroll_anim = .{};
+            }
 
             var buffered = self.tty.writer();
             try self.vx.render(buffered);
@@ -875,6 +896,31 @@ pub const Context = struct {
             self.pending_command_text = null;
             if (new_state == .command) self.current_mode.command.text_input.insertSliceAtCursor(text) catch {};
         }
+    }
+
+    fn scrollPosition(self: *Self) [2]i32 {
+        return .{ self.document_handler.getCurrentPageNumber(), self.document_handler.getScrollY() };
+    }
+
+    pub fn scrollSmooth(self: *Self, dy: f32) void {
+        if (!self.config.general.smooth_scroll) return self.document_handler.scrollY(dy);
+        const settled = self.scroll_settled orelse 0;
+        self.scroll_settled = null;
+        self.document_handler.scrollY(@floatFromInt(-settled));
+        self.scroll_anim.push(@intFromFloat(dy), time.nowNs());
+    }
+
+    // Other keys act on where the scroll is heading, not on the frame it is at.
+    fn settleScroll(self: *Self) void {
+        if (!self.scroll_anim.active()) return;
+        self.scroll_settled = self.scroll_anim.owed;
+        self.document_handler.scrollY(@floatFromInt(self.scroll_anim.owed));
+    }
+
+    fn dropSettledScroll(self: *Self) void {
+        if (self.scroll_settled == null) return;
+        self.scroll_settled = null;
+        self.scroll_anim = .{};
     }
 
     // Half the visible viewport, scrolled with a short ease-out animation.
@@ -965,6 +1011,8 @@ pub const Context = struct {
         switch (event) {
             .key_press => |key| {
                 self.progress_text = null;
+                self.settleScroll();
+                defer self.dropSettledScroll();
                 try self.handleKeyStroke(key);
             },
             .mouse => |mouse| {
@@ -981,6 +1029,7 @@ pub const Context = struct {
             .sync => |r| self.onSync(r),
             .control => |cmd| {
                 defer self.allocator.free(cmd);
+                self.scroll_anim = .{};
                 self.handleControl(cmd);
             },
             .file_changed => {
@@ -1138,6 +1187,7 @@ pub const Context = struct {
     pub fn clearCache(self: *Self) void {
         _ = self.cache_gen.fetchAdd(1, .monotonic);
         self.cache.clear() catch {};
+        self.render_costs.clearRetainingCapacity();
     }
 
     // Pulls finished background renders in, transmitting them to the terminal
@@ -1193,7 +1243,7 @@ pub const Context = struct {
         var fwd: u32 = next_page;
         while (fwd < @min(@as(u32, next_page) + window, total) and n < jobs.len) : (fwd += 1) {
             const key = self.cacheKeyFor(@intCast(fwd));
-            if (!room.take(self.cache.costOf(key) orelse self.renderCost(key.page, zoom))) break;
+            if (!room.take(self.cache.costOf(key) orelse self.renderCost(key, zoom) orelse break)) break;
             if (self.cache.get(key) != null) continue;
             const params = self.document_handler.prerenderParams(self.allocator, key.page) catch continue;
             jobs[n] = .{ .key = key, .params = params };
@@ -1202,7 +1252,7 @@ pub const Context = struct {
         var back: u16 = 1;
         while (back <= window and top_page >= back and n < jobs.len) : (back += 1) {
             const key = self.cacheKeyFor(top_page - back);
-            if (!room.take(self.cache.costOf(key) orelse self.renderCost(key.page, zoom))) break;
+            if (!room.take(self.cache.costOf(key) orelse self.renderCost(key, zoom) orelse break)) break;
             if (self.cache.get(key) != null) continue;
             const params = self.document_handler.prerenderParams(self.allocator, key.page) catch continue;
             jobs[n] = .{ .key = key, .params = params };
@@ -1224,10 +1274,15 @@ pub const Context = struct {
         }
     };
 
-    fn renderCost(self: *Self, page: u16, zoom: f32) usize {
-        const b = self.document_handler.getRenderBound(page);
+    // Memoized because asking the document waits out a background render; null while it is busy.
+    fn renderCost(self: *Self, key: Cache.Key, zoom: f32) ?usize {
+        if (self.render_costs.get(key)) |cost| return cost;
+        const b = self.document_handler.tryRenderBound(key.page) orelse return null;
         const bytes = @ceil((b.x1 - b.x0) * zoom) * @ceil((b.y1 - b.y0) * zoom) * 4.0;
-        return if (bytes >= 0 and bytes < 1e15) @intFromFloat(bytes) else std.math.maxInt(usize);
+        const cost: usize = if (bytes >= 0 and bytes < 1e15) @intFromFloat(bytes) else std.math.maxInt(usize);
+        if (self.render_costs.count() >= 1024) self.render_costs.clearRetainingCapacity();
+        self.render_costs.put(self.allocator, key, cost) catch {};
+        return cost;
     }
 
     pub fn drawCurrentPage(self: *Self, win: vaxis.Window) !void {

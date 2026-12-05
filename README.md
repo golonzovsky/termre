@@ -30,7 +30,7 @@ Modal, vim-like: `?` lists every key and `:` command. Details in [docs/commands.
 
 ## Features
 
-- Continuous scroll with smooth half-page jumps (`Ctrl+D`/`Ctrl+U`); mouse and trackpad
+- Continuous scroll, smooth for `j`/`k` and half-page jumps (`Ctrl+D`/`Ctrl+U`); mouse and trackpad
 - Zoom (`i`/`o`), fit-width lock (`W`), multi-column spread for wide monitors (`d`, `d3` for three, `:spread N`)
 - Margin cropping: auto (`t`), manual (`:crop`), or interactive with mouse-draggable lines (`c`); odd-page alignment (`:oddx`)
 - Print export (`:export`) — a lossless copy of the PDF with the crop baked in

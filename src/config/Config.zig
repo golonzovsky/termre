@@ -86,6 +86,7 @@ pub const General = struct {
     zoom_min: f32 = 1.0,
     // pixels
     scroll_step: f32 = 100.0,
+    smooth_scroll: bool = true,
     // seconds
     retry_delay: f32 = 0.2,
     timeout: f32 = 5.0,

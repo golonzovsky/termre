@@ -50,9 +50,10 @@ non-obvious ones:
   popup (contents, marks, highlights, search results) a click on a row does
   what `Enter` does, the wheel scrolls; in the contents a right click, or a
   left click on the `▸`/`▾` marker, folds or unfolds the entry
-- `j`/`k` scroll a step and wheel/trackpad scrolls; `Ctrl+D`/`Ctrl+U` scroll
-  half a page with a short smooth animation (in the TOC and the marks / search /
-  highlights popups they jump the list half a screen)
+- `j`/`k` glide a step (`general.smoothScroll: false` makes them jump) and
+  wheel/trackpad scrolls; `Ctrl+D`/`Ctrl+U` scroll half a page with a short
+  smooth animation (in the TOC and the marks / search / highlights popups they
+  jump the list half a screen)
 - list popups (TOC, marks, search, highlights) share one key set: `j`/`k` or
   arrows move, `g`/`G` first/last, `Enter` jumps, `d` deletes a mark/highlight,
   `r` renames a mark, Esc closes (`keyMap.list*` to rebind)

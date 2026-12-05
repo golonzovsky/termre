@@ -139,6 +139,7 @@ general:
   zoomStep: 1.1
   zoomMin: 1.0
   scrollStep: 100.0
+  smoothScroll: true
   retryDelay: 0.2
   timeout: 5.0
   detectDpi: true
@@ -321,6 +322,7 @@ The `general` section includes various display and timing settings.
 | `zoomStep` | Float | Zoom multiplier per keystroke |
 | `zoomMin` | Float | Minimum zoom level allowed |
 | `scrollStep` | Float (pixels) | Distance the viewport moves per scroll keystroke |
+| `smoothScroll` | Boolean | Glide `scrollUp`/`scrollDown` to the new position instead of jumping; a held key scrolls at a steady speed |
 | `detectDpi` | Boolean | Enables pixel-density detection so that 100% zoom = actual size |
 | `shmTransfer` | Boolean | Raw-RGB page transfer via POSIX shared memory (kitty `t=s`); disable to fall back to PNG temp files for terminals without shm support (done automatically inside zellij; Rex streams the bytes directly) |
 | `dpi` | Float | Pixel density to use if `detectDpi` is false, or fallback if detection fails |

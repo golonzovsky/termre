@@ -195,11 +195,11 @@ fn toggleInvert(ctx: *Context) void {
 }
 
 fn scrollUp(ctx: *Context) void {
-    ctx.document_handler.scrollY(ctx.config.general.scroll_step);
+    ctx.scrollSmooth(ctx.config.general.scroll_step);
 }
 
 fn scrollDown(ctx: *Context) void {
-    ctx.document_handler.scrollY(-ctx.config.general.scroll_step);
+    ctx.scrollSmooth(-ctx.config.general.scroll_step);
 }
 
 fn scrollHalfDown(ctx: *Context) void {

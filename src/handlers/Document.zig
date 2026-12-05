@@ -306,6 +306,17 @@ fn renderBoundLocked(self: *Self, page: [*c]c.fz_page, crop: Crop) RenderBound {
 pub fn renderBound(self: *Self, page_number: u16, crop: Crop) !RenderBound {
     self.lock();
     defer self.unlock();
+    return self.pageRenderBoundLocked(page_number, crop);
+}
+
+// Null while a render holds the document, for the draw path, which must not wait.
+pub fn tryRenderBound(self: *Self, page_number: u16, crop: Crop) ?RenderBound {
+    if (!self.render_mutex.tryLock()) return null;
+    defer self.unlock();
+    return self.pageRenderBoundLocked(page_number, crop) catch null;
+}
+
+fn pageRenderBoundLocked(self: *Self, page_number: u16, crop: Crop) !RenderBound {
     if (self.doc == null or page_number >= self.total_pages) return types.DocumentError.PageLoadFailed;
     const page = c.fz_load_page_z(self.ctx, self.doc, @as(c_int, @intCast(page_number))) orelse
         return types.DocumentError.PageLoadFailed;

@@ -12,7 +12,7 @@ clip-region-only scroll redraws).
 |---|---|---|---|
 | **Figure-preview "portals"** — pop a small second kitty image of a referenced figure/table/equation in place while reading | high | high | second-image cropped render + placement used to stall; now cheap. `fz_extract_pages_z` already crops/rasterizes diagram regions; marks already store page+scroll+comment |
 | **Reading guide / ruler** — translucent band over the current line, advances with j/k | med | med | was a re-render per line move; now a clip update or one-pass blend (`tintRects`). `fz_line_text_at_z` gives the line bbox |
-| **Pixel-smooth sub-cell scroll + inertia** — scroll by pixels with momentum, not cell-quantized steps | med | high | ❌ tried & removed: sub-cell clip distorts on Ghostty (scales the partial top cell), and cell-stepped momentum wasn't worth it. Would need fixing kitty-graphics clip scaling upstream |
+| **Pixel-smooth sub-cell scroll + inertia** — scroll by pixels with momentum, not cell-quantized steps | med | high | `j`/`k` glide pixel-exact on a spring (`general.smoothScroll`), which works since slices are placed at native size; the first try was removed because sub-cell clips were scaled on Ghostty. Wheel inertia is not done |
 | **Thumbnail page-grid jump** — contact-sheet of pages to scan + jump | med | med | vaxis downscales cached pages ~free; low-zoom renders fast now. Reuses `gotoHit`/`pushJump` |
 | ~~**Wider render-ahead (±3)**~~ ✅ done — prerender a deeper window so fast flipping stays warm | med | low | 6-slot prerenderer, ±3 forward-biased window, cache bumped to 14 pages |
 | **Live search-as-you-type preview** | med | high | per-keystroke page preview is now cheap — BUT `runSearch` is a synchronous full-doc scan; still needs debounce + cancellable background search |
@@ -49,8 +49,8 @@ clip-region-only scroll redraws).
 
 ## Status
 
-- [ ] Momentum / smooth in-page scroll — **tried, removed**. Sub-cell (pixel-exact)
-  positioning distorts on Ghostty (clipping at a non-cell pixel makes it scale the
-  partial top cell); without it, momentum was only cell-stepped and not worth the
-  complexity. Scroll is plain/instant. `Ctrl+D`/`Ctrl+U` half-page animation is kept.
+- [x] Smooth in-page scroll — **done** for `j`/`k`: a critically damped spring,
+  pixel-exact, paced at the display rate, not blocking input. The first try was
+  removed because sub-cell clips were scaled on Ghostty; native-size slices fixed
+  that. Wheel/trackpad steps stay instant, `Ctrl+D`/`Ctrl+U` keep their own animation.
 - [x] Wider render-ahead (±3) — **done**

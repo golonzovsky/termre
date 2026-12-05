@@ -8,5 +8,6 @@ test {
     _ = @import("handlers/Markdown.zig");
     _ = @import("utilities/duration.zig");
     _ = @import("utilities/time.zig");
+    _ = @import("utilities/ScrollAnim.zig");
     _ = @import("utilities/fs.zig");
 }
