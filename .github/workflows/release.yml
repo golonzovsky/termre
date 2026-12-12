@@ -19,13 +19,13 @@ jobs:
             target: linux-x86_64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.0
+          version: 0.17.1
 
       - name: Build
         run: zig build --release=small
@@ -37,7 +37,7 @@ jobs:
             > re-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
 
       - name: Attach to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             re-*.tar.gz

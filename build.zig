@@ -84,11 +84,10 @@ pub fn build(b: *std.Build) void {
     mupdf_build_step.addArgs(&.{
         "XCFLAGS=-w -DTOFU -DTOFU_CJK -DFZ_ENABLE_PDF=1 " ++
             "-DFZ_ENABLE_XPS=0 -DFZ_ENABLE_SVG=0 -DFZ_ENABLE_CBZ=0 " ++
-            "-DFZ_ENABLE_IMG=0 -DFZ_ENABLE_HTML=0 -DFZ_ENABLE_EPUB=0",
-        "tools=no",
-        "apps=no",
+            "-DFZ_ENABLE_IMG=0 -DFZ_ENABLE_HTML=0 -DFZ_ENABLE_EPUB=0 " ++
+            "-DFZ_ENABLE_MD=0 -DFZ_ENABLE_HYPHEN=0",
         b.fmt("prefix={s}", .{prefix}),
-        "install",
+        "install-libs",
     });
 
     const exe_mod = b.createModule(.{

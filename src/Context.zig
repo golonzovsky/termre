@@ -241,12 +241,7 @@ pub const Context = struct {
             }
         }
 
-        // The clipboard allocator must be set: without it, vaxis's parser
-        // null-unwraps on any OSC 52 sequence the terminal sends back (e.g.
-        // Ghostty responding around its clipboard-write confirmation), which
-        // crashes the input thread. The decoded text is freed by the loop
-        // since our Event union has no `paste` field.
-        const vx = try vaxis.init(io, allocator, env, .{ .system_clipboard_allocator = allocator });
+        const vx = try vaxis.init(io, allocator, env, .{});
         const buf = try allocator.alloc(u8, 4096);
         const tty = try vaxis.Tty.init(io, buf);
         const reload_indicator_timer = ReloadIndicatorTimer.init(config);

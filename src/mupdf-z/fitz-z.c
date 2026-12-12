@@ -184,9 +184,7 @@ static float md_body_size(fz_stext_page *page) {
   return (float)best_idx;
 }
 
-// Emit a text line as a structured event by copying its chars into the scratch buffer.
-static void extract_emit_line(fz_context *ctx, extract_state *st, fz_stext_line *l) {
-  int n = 0;
+static int extract_append_line(fz_context *ctx, extract_state *st, fz_stext_line *l, int n) {
   for (fz_stext_char *c = l->first_char; c && n < EXTRACT_MAX_LINE_CHARS; c = c->next) {
     fz_char_z *out = &st->line_buf[n++];
     out->codepoint = (unsigned int)c->c;
@@ -197,7 +195,7 @@ static void extract_emit_line(fz_context *ctx, extract_state *st, fz_stext_line 
     out->size = c->size;
     out->origin_y = c->origin.y;
   }
-  st->on_event(st->event_userdata, FZ_EXTRACT_EVENT_LINE, st->line_buf, n, NULL);
+  return n;
 }
 
 static void extract_emit_block_end(extract_state *st) {
@@ -262,8 +260,17 @@ static void extract_walk(fz_context *ctx, extract_state *st, fz_stext_block *blo
     if (b->type == FZ_STEXT_BLOCK_TEXT) {
       if (page_h > 0 && b->bbox.y0 >= footer_y) continue;
       extract_flush_pending(ctx, st);
+      int n = 0;
       for (fz_stext_line *l = b->u.t.first_line; l; l = l->next) {
-        extract_emit_line(ctx, st, l);
+        n = extract_append_line(ctx, st, l, n);
+        // mupdf >= 1.27 only flags a dehyphenated line; dropping the hyphen and merging is ours to do
+        if ((l->flags & FZ_STEXT_LINE_FLAGS_JOINED) && l->next && l->last_char &&
+            n > 0 && n < EXTRACT_MAX_LINE_CHARS && fz_is_unicode_hyphen(l->last_char->c)) {
+          n--;
+          continue;
+        }
+        st->on_event(st->event_userdata, FZ_EXTRACT_EVENT_LINE, st->line_buf, n, NULL);
+        n = 0;
       }
       extract_emit_block_end(st);
     } else if (b->type == FZ_STEXT_BLOCK_STRUCT && b->u.s.down) {
