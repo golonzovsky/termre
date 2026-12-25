@@ -1,0 +1,38 @@
+namespace re
+
+fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.eprintln("usage: re FILE PAGE ZOOM OUT.png")
+        return 2
+    }
+    let data = std.sys.Fs.read(args[0])?
+    let page = (std.num.parse_u64(args[1]) ?? 1) - 1
+    let zoom = std.num.parse_f64(args[2]) ?? 1.0
+    let t0 = std.sys.Clock.now()
+    let p = try { Pdf.open(move data)? } catch {
+        e => {
+            std.sys.Stdio.eprintln(pdf.format_pdf_error(e))
+            return 3
+        },
+    }
+    let t1 = std.sys.Clock.now()
+    let (img, st) = try { render_page(mut p, page, zoom)? } catch {
+        e => {
+            std.sys.Stdio.eprintln(pdf.format_pdf_error(e))
+            return 3
+        },
+    }
+    let t2 = std.sys.Clock.now()
+    let line = "pages=${p.pages.len()} size=${img.w}x${img.h} open_ms=${(t1 - t0) / 1_000_000} render_ms=${(t2 - t1) / 1_000_000} glyphs=${st.glyphs} missing=${st.missing} fonts_failed=${st.fonts_failed} images=${st.images} drawn=${st.drawn} shadings=${st.shadings} errors=${st.errors}\n"
+    let png = image.png_encode(img)?
+    std.sys.Fs.write(args[3], png)?
+    std.sys.Stdio.write_out(line)?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run() catch { _ => 4 }
+    }
+}

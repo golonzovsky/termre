@@ -1,0 +1,399 @@
+namespace re
+
+priv struct JbTextHuff { fs: JbHuff, ds: JbHuff, dt: JbHuff, rdw: JbHuff, rdh: JbHuff, rdx: JbHuff, rdy: JbHuff, rsize: JbHuff, ids: JbHuff }
+
+priv fn jb_no_text_huff() -> JbTextHuff {
+    JbTextHuff { fs: jb_no_huff(), ds: jb_no_huff(), dt: jb_no_huff(), rdw: jb_no_huff(), rdh: jb_no_huff(), rdx: jb_no_huff(), rdy: jb_no_huff(), rsize: jb_no_huff(), ids: jb_no_huff() }
+}
+
+/// corner: 0 bottom left, 1 top left, 2 bottom right, 3 top right.
+priv struct JbText { huff: bool, refine: bool, strip_bits: u64, corner: u32, transposed: bool, op: u32, fill: bool, gap: i64, small: bool, at: [i64; 8], count: u64 }
+
+priv fn jb_num(mut a: JbArith, d: [u8], mut p: u64, huff: bool, t: JbHuff, which: u64) -> i64 fails { JbError } {
+    if huff { jb_huff_get(t, d, mut p)? } else { jb_mq_int(mut a, d, which) }
+}
+
+priv fn jb_known(v: i64) -> i64 fails { JbError } {
+    if v == JB_OOB { fail JbError {} }
+    v
+}
+
+priv fn jb_size(v: i64) -> u64 fails { JbError } {
+    if v < 0 || v > JB_MAX_PIXELS.to_i64() { fail JbError {} }
+    v.to_u64()
+}
+
+/// Steps over a refinement bitmap of `size` bytes in Huffman data; a size of 0 means it was not recorded.
+priv fn jb_skip_refined(d: [u8], mut p: u64, size: u64, m: JbMq) {
+    p = std.num.min(if size > 0 { p + size * 8 } else { m.p * 8 }, d.len() * 8)
+}
+
+priv fn jb_text(d: [u8], mut a: JbArith, mut p: u64, h: JbTextHuff, t: JbText, syms: [u32], glyphs: [JbBitmap], mut out: JbBitmap, mut budget: u64) fails { JbError } {
+    if t.fill { jb_fill(mut out, true) }
+    let strips = (1u64 << t.strip_bits.to_u32()).to_i64()
+    let top = 0 - jb_known(jb_num(mut a, d, mut p, t.huff, h.dt, JB_DT)?)? * strips
+    let first: i64 = 0
+    let n: u64 = 0
+    while n < t.count {
+        top += jb_known(jb_num(mut a, d, mut p, t.huff, h.dt, JB_DT)?)? * strips
+        first += jb_known(jb_num(mut a, d, mut p, t.huff, h.fs, JB_FS)?)?
+        let s = first
+        loop {
+            jb_charge(mut budget, 64)?
+            let line = if t.strip_bits == 0 { 0 } else if t.huff { jb_bits(d, mut p, t.strip_bits)?.to_i64() } else { jb_known(jb_mq_int(mut a, d, JB_IT))? }
+            let id = if t.huff { jb_known(jb_huff_get(h.ids, d, mut p)?)?.to_u64() } else { jb_mq_id(mut a, d) }
+            let refined = t.refine && (if t.huff { jb_bits(d, mut p, 1)? == 1 } else { jb_known(jb_mq_int(mut a, d, JB_RI))? != 0 })
+            let known = id < syms.len()
+            let glyph = jb_blank()
+            if refined {
+                let rdw = jb_known(jb_num(mut a, d, mut p, t.huff, h.rdw, JB_RDW)?)?
+                let rdh = jb_known(jb_num(mut a, d, mut p, t.huff, h.rdh, JB_RDH)?)?
+                let rdx = jb_known(jb_num(mut a, d, mut p, t.huff, h.rdx, JB_RDX)?)?
+                let rdy = jb_known(jb_num(mut a, d, mut p, t.huff, h.rdy, JB_RDY)?)?
+                if !known { fail JbError {} }
+                let size: u64 = 0
+                if t.huff {
+                    size = jb_size(jb_huff_get(h.rsize, d, mut p)?)?
+                    p = (p + 7) / 8 * 8
+                    a.m = jb_mq_new(d, p / 8)
+                }
+                let r = glyphs[syms[id].to_u64()]
+                glyph = jb_bitmap(jb_size(r.w.to_i64() + rdw)?, jb_size(r.h.to_i64() + rdh)?, mut budget)?
+                jb_refine(mut a.m, d, mut a.gr, mut glyph, r, (rdw >> 1) + rdx, (rdh >> 1) + rdy, t.small, t.at, false)?
+                if t.huff { jb_skip_refined(d, mut p, size, a.m) }
+            }
+            if known {
+                let g = if refined { glyph } else { glyphs[syms[id].to_u64()] }
+                jb_charge(mut budget, g.stride * g.h)?
+                let w = g.w.to_i64()
+                let tall = g.h.to_i64()
+                let along = if t.transposed { tall - 1 } else { w - 1 }
+                let far = if t.transposed { t.corner == 0 || t.corner == 2 } else { t.corner >= 2 }
+                if far { s += along }
+                let (x, y) = if t.transposed { (top + line, s) } else { (s, top + line) }
+                if t.corner >= 2 { x -= w - 1 }
+                if t.corner == 0 || t.corner == 2 { y -= tall - 1 }
+                jb_compose(mut out, g, x, y, t.op)
+                if !far { s += along }
+            }
+            n += 1
+            let step = jb_num(mut a, d, mut p, t.huff, h.ds, JB_DS)?
+            if step == JB_OOB || n >= t.count { break }
+            s += step + t.gap
+        }
+    }
+}
+
+priv fn jb_id_bits(n: u64) -> u64 {
+    let bits: u64 = 0
+    while 1u64 << bits < n { bits += 1 }
+    bits
+}
+
+/// The symbol ID code lengths of a Huffman text region (7.4.3.1.7).
+priv fn jb_id_codes(d: [u8], mut p: u64, n: u64) -> JbHuff fails { JbError } {
+    let runs: Vec<JbLine> = []
+    for i in 0..35i64 { runs.push(JbLine { len: jb_bits(d, mut p, 4)?.to_u8(), range: 0, low: i }) }
+    let codes = jb_huff(runs)
+    let out: Vec<JbLine> = []
+    while out.len() < n {
+        let v = jb_huff_get(codes, d, mut p)?
+        let len: u8 = 0
+        let times: u64 = 1
+        if v < 32 {
+            len = v.to_u8()
+        } else if v == 32 {
+            if out.len() == 0 { fail JbError {} }
+            len = out[out.len() - 1].len
+            times = jb_bits(d, mut p, 2)? + 3
+        } else {
+            times = if v == 33 { jb_bits(d, mut p, 3)? + 3 } else { jb_bits(d, mut p, 7)? + 11 }
+        }
+        for _ in 0..times { if out.len() < n { out.push(JbLine { len, range: 0, low: out.len().to_i64() }) } }
+    }
+    p = (p + 7) / 8 * 8
+    jb_huff(out)
+}
+
+/// Hands out a segment's user-supplied tables in the order its flags ask for them.
+priv struct JbTables { all: Vec<JbHuff>, next: u64 }
+
+priv fn jb_table(mut t: JbTables, std: u64) -> JbHuff fails { JbError } {
+    if std > 0 { return jb_std_huff(std) }
+    t.next += 1
+    if t.next > t.all.len() { fail JbError {} }
+    t.all[t.next - 1].clone()
+}
+
+priv struct JbDict { ids: Vec<u32>, gb: Vec<u8>, gr: Vec<u8> }
+
+priv fn jb_symbols(d: [u8], syms: Vec<u32>, mut tables: JbTables, kept: Option<view JbDict>, mut glyphs: Vec<JbBitmap>, mut budget: u64) -> JbDict fails { JbError } {
+    let p: u64 = 0
+    let flags = jb_bits(d, mut p, 16)?
+    let huff = flags & 1 != 0
+    let aggregate = flags & 2 != 0
+    let template = flags >> 10 & 3
+    let small = flags >> 12 & 1 != 0
+    let at: [i64; 8] = [0; 8]
+    let rat: [i64; 8] = [0; 8]
+    if !huff {
+        let n = JB_TEMPLATES[template].count
+        at = jb_at_pixels(d, p / 8, n)?
+        p += n * 16
+    }
+    if aggregate && !small {
+        rat = jb_at_pixels(d, p / 8, 2)?
+        p += 32
+    }
+    let exported = jb_bits(d, mut p, 32)?
+    let fresh = jb_bits(d, mut p, 32)?
+    if fresh > JB_MAX_SYMBOLS || syms.len() + fresh > JB_MAX_SYMBOLS { fail JbError {} }
+    let dh = jb_no_huff()
+    let dw = jb_no_huff()
+    let bmsize = jb_no_huff()
+    let agg = jb_no_huff()
+    let id_bits = jb_id_bits(syms.len() + fresh)
+    let th = jb_no_text_huff()
+    let gb: Vec<u8> = Vec.filled(65536, 0)
+    let gr: Vec<u8> = Vec.filled(8192, 0)
+    jb_charge(mut budget, 65536 + (1u64 << id_bits))?
+    if flags & 0x100 != 0 {
+        let .Some(k) = kept else { fail JbError {} }
+        if k.gb.len() == 0 { fail JbError {} }
+        gb = k.gb.clone()
+        gr = k.gr.clone()
+    }
+    if huff {
+        dh = jb_table(mut tables, match flags >> 2 & 3 { 0 => 4, 1 => 5, 3 => 0, _ => fail JbError {} })?
+        dw = jb_table(mut tables, match flags >> 4 & 3 { 0 => 2, 1 => 3, 3 => 0, _ => fail JbError {} })?
+        bmsize = jb_table(mut tables, if flags & 0x40 != 0 { 0 } else { 1 })?
+        agg = jb_table(mut tables, if flags & 0x80 != 0 { 0 } else { 1 })?
+        if id_bits == 0 { id_bits = 1 }
+        th = JbTextHuff {
+            fs: jb_std_huff(6), ds: jb_std_huff(8), dt: jb_std_huff(11), rdw: jb_std_huff(15), rdh: jb_std_huff(15), rdx: jb_std_huff(15), rdy: jb_std_huff(15), rsize: jb_std_huff(1),
+            ids: jb_huff(Vec.from_fn(if aggregate { syms.len() + fresh } else { 0 }) { i => JbLine { len: id_bits.to_u8(), range: 0, low: i.to_i64() } }),
+        }
+    }
+    let a = jb_arith(jb_mq_new(d, p / 8), id_bits, move gr)
+    let text = JbText { huff, refine: true, strip_bits: 0, corner: 1, transposed: false, op: 0, fill: false, gap: 0, small, at: rat, count: 0 }
+    let ids = syms.clone()
+    let total = syms.len() + fresh
+    let tall: i64 = 0
+    while ids.len() < total {
+        jb_charge(mut budget, 64)?
+        tall += jb_known(jb_num(mut a, d, mut p, huff, dh, JB_DH)?)?
+        let h = jb_size(tall)?
+        let wide: i64 = 0
+        let sum: u64 = 0
+        let widths: Vec<u64> = []
+        loop {
+            let v = jb_num(mut a, d, mut p, huff, dw, JB_DW)?
+            if v == JB_OOB { break }
+            if ids.len() + widths.len() >= total { fail JbError {} }
+            wide += v
+            let w = jb_size(wide)?
+            if huff && !aggregate {
+                jb_charge(mut budget, 64)?
+                sum += w
+                widths.push(w)
+                continue
+            }
+            let g = jb_bitmap(w, h, mut budget)?
+            if !aggregate {
+                jb_generic(mut a.m, d, mut gb, mut g, template, at, false, .None)?
+            } else {
+                let n = jb_size(jb_known(jb_num(mut a, d, mut p, huff, agg, JB_AI)?)?)?
+                if n == 1 {
+                    let id = if huff { jb_bits(d, mut p, id_bits)? } else { jb_mq_id(mut a, d) }
+                    let dx = jb_known(jb_num(mut a, d, mut p, huff, th.rdx, JB_RDX)?)?
+                    let dy = jb_known(jb_num(mut a, d, mut p, huff, th.rdy, JB_RDY)?)?
+                    if id >= ids.len() { fail JbError {} }
+                    let size: u64 = 0
+                    if huff {
+                        size = jb_size(jb_huff_get(th.rsize, d, mut p)?)?
+                        p = (p + 7) / 8 * 8
+                        a.m = jb_mq_new(d, p / 8)
+                    }
+                    jb_refine(mut a.m, d, mut a.gr, mut g, glyphs[ids[id].to_u64()], dx, dy, small, rat, false)?
+                    if huff { jb_skip_refined(d, mut p, size, a.m) }
+                } else {
+                    jb_text(d, mut a, mut p, th, JbText { count: n, ..text }, ids, glyphs, mut g, mut budget)?
+                }
+            }
+            ids.push(glyphs.len().to_u32())
+            glyphs.push(move g)
+        }
+        if huff && !aggregate {
+            let size = jb_size(jb_huff_get(bmsize, d, mut p)?)?
+            p = (p + 7) / 8 * 8
+            let all = jb_bitmap(sum, h, mut budget)?
+            let from = p / 8
+            if size == 0 {
+                let row = (sum + 7) / 8
+                size = row * h
+                if from + size > d.len() { fail JbError {} }
+                for y in 0..h {
+                    for i in 0..row {
+                        let at = y * all.stride + i / 4
+                        all.px[at] = all.px[at] | d[from + y * row + i].to_u32() << (24 - i % 4 * 8).to_u32()
+                    }
+                }
+            } else {
+                if from + size > d.len() { fail JbError {} }
+                jb_mmr(d[0..from + size], from, mut all)
+            }
+            p += size * 8
+            let x: i64 = 0
+            for w in widths {
+                let g = jb_bitmap(w, h, mut budget)?
+                jb_compose(mut g, all, x, 0, 4)
+                x -= w.to_i64()
+                ids.push(glyphs.len().to_u32())
+                glyphs.push(move g)
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let on = false
+    let runs = if huff { jb_std_huff(1) } else { jb_no_huff() }
+    while i < total {
+        jb_charge(mut budget, 1024)?
+        let n = jb_size(jb_known(jb_num(mut a, d, mut p, huff, runs, JB_EX)?)?)?
+        if n > total - i { fail JbError {} }
+        if on { for k in i..i + n { out.push(ids[k]) } }
+        i += n
+        on = !on
+    }
+    if out.len() != exported { fail JbError {} }
+    if flags & 0x200 == 0 { return JbDict { ids: move out, gb: [], gr: [] } }
+    let JbArith { gr: last, .. } = move a
+    JbDict { ids: move out, gb: move gb, gr: move last }
+}
+
+/// The data after a text region's region information; `out` is fresh.
+priv fn jb_text_region(d: [u8], syms: [u32], mut tables: JbTables, glyphs: [JbBitmap], mut out: JbBitmap, mut budget: u64) fails { JbError } {
+    let p: u64 = 0
+    let flags = jb_bits(d, mut p, 16)?
+    let huff = flags & 1 != 0
+    let refine = flags & 2 != 0
+    let small = flags & 0x8000 != 0
+    let gap = (flags >> 10 & 31).to_i64()
+    if gap > 15 { gap -= 32 }
+    let picks = if huff { jb_bits(d, mut p, 16)? } else { 0 }
+    let at: [i64; 8] = [0; 8]
+    if refine && !small {
+        at = jb_at_pixels(d, p / 8, 2)?
+        p += 32
+    }
+    let count = jb_bits(d, mut p, 32)?
+    let h = jb_no_text_huff()
+    let id_bits = jb_id_bits(syms.len())
+    if huff {
+        let refined: [u64; 4] = [14, 15, 99, 0]
+        h.fs = jb_table(mut tables, match picks & 3 { 0 => 6, 1 => 7, 3 => 0, _ => fail JbError {} })?
+        h.ds = jb_table(mut tables, match picks >> 2 & 3 { 0 => 8, 1 => 9, 2 => 10, _ => 0 })?
+        h.dt = jb_table(mut tables, match picks >> 4 & 3 { 0 => 11, 1 => 12, 2 => 13, _ => 0 })?
+        for k in 3..7u64 { if picks >> (k * 2).to_u32() & 3 == 2 { fail JbError {} } }
+        h.rdw = jb_table(mut tables, refined[picks >> 6 & 3])?
+        h.rdh = jb_table(mut tables, refined[picks >> 8 & 3])?
+        h.rdx = jb_table(mut tables, refined[picks >> 10 & 3])?
+        h.rdy = jb_table(mut tables, refined[picks >> 12 & 3])?
+        h.rsize = jb_table(mut tables, if picks >> 14 & 1 == 0 { 1 } else { 0 })?
+        h.ids = jb_id_codes(d, mut p, syms.len())?
+        id_bits = 0
+    }
+    jb_charge(mut budget, 8192 + (1u64 << id_bits))?
+    let t = JbText {
+        huff, refine, strip_bits: flags >> 2 & 3, corner: (flags >> 4 & 3).to_u32(), transposed: flags & 0x40 != 0, op: (flags >> 7 & 3).to_u32(), fill: flags & 0x200 != 0, gap, small, at, count,
+    }
+    let a = jb_arith(jb_mq_new(d, p / 8), id_bits, Vec.filled(8192, 0u8))
+    jb_text(d, mut a, mut p, h, t, syms, glyphs, mut out, mut budget)?
+}
+
+priv fn jb_patterns(d: [u8], mut glyphs: Vec<JbBitmap>, mut budget: u64) -> Vec<u32> fails { JbError } {
+    let p: u64 = 0
+    let flags = jb_bits(d, mut p, 8)?
+    let w = jb_bits(d, mut p, 8)?
+    let h = jb_bits(d, mut p, 8)?
+    let n = jb_bits(d, mut p, 32)? + 1
+    if w == 0 || h == 0 || n > JB_MAX_SYMBOLS { fail JbError {} }
+    let all = jb_bitmap(w * n, h, mut budget)?
+    if flags & 1 != 0 {
+        jb_mmr(d, 7, mut all)
+    } else {
+        let template = flags >> 1 & 3
+        let at = JB_TEMPLATES[template].near
+        at[0] = 0 - w.to_i64()
+        at[1] = 0
+        let m = jb_mq_new(d, 7)
+        let cx: Vec<u8> = Vec.filled(65536, 0)
+        jb_generic(mut m, d, mut cx, mut all, template, at, false, .None)?
+    }
+    let out: Vec<u32> = []
+    for i in 0..n {
+        let g = jb_bitmap(w, h, mut budget)?
+        jb_compose(mut g, all, 0 - (i * w).to_i64(), 0, 4)
+        out.push(glyphs.len().to_u32())
+        glyphs.push(move g)
+    }
+    out
+}
+
+/// The data after a halftone region's region information; `out` is fresh.
+priv fn jb_halftone(d: [u8], pats: [u32], glyphs: [JbBitmap], mut out: JbBitmap, mut budget: u64) fails { JbError } {
+    let p: u64 = 0
+    let flags = jb_bits(d, mut p, 8)?
+    let gw = jb_bits(d, mut p, 32)?
+    let gh = jb_bits(d, mut p, 32)?
+    let gx = jb_bits(d, mut p, 32)?.to_u32().to_i32().to_i64()
+    let gy = jb_bits(d, mut p, 32)?.to_u32().to_i32().to_i64()
+    let rx = jb_bits(d, mut p, 16)?.to_i64()
+    let ry = jb_bits(d, mut p, 16)?.to_i64()
+    if pats.len() == 0 { fail JbError {} }
+    let mmr = flags & 1 != 0
+    let template = flags >> 1 & 3
+    let op = (flags >> 4 & 7).to_u32()
+    if flags & 0x80 != 0 { jb_fill(mut out, true) }
+    let cell = glyphs[pats[0].to_u64()]
+    let skip = jb_bitmap(gw, gh, mut budget)?
+    jb_charge(mut budget, gw * gh)?
+    let use_skip = flags & 8 != 0
+    if use_skip {
+        for m in 0..gh.to_i64() {
+            for n in 0..gw.to_i64() {
+                let x = (gx + m * ry + n * rx) >> 8
+                let y = (gy + m * rx - n * ry) >> 8
+                if x + cell.w.to_i64() <= 0 || x >= out.w.to_i64() || y + cell.h.to_i64() <= 0 || y >= out.h.to_i64() {
+                    let at = m.to_u64() * skip.stride + n.to_u64() / 32
+                    skip.px[at] = skip.px[at] | 0x8000_0000u32 >> (n & 31).to_u32()
+                }
+            }
+        }
+    }
+    let levels: Vec<u32> = Vec.filled(gw * gh, 0)
+    let q = jb_mq_new(d, p / 8)
+    let cx: Vec<u8> = Vec.filled(65536, 0)
+    let from = p / 8
+    let last = jb_blank()
+    for _ in 0..std.num.max(1u64, jb_id_bits(pats.len())) {
+        let plane = jb_bitmap(gw, gh, mut budget)?
+        if mmr {
+            from = jb_mmr(d, from, mut plane)
+        } else {
+            jb_generic(mut q, d, mut cx, mut plane, template, JB_TEMPLATES[template].near, false, if use_skip { Option.Some(skip) } else { Option.None })?
+        }
+        for i in 0..last.px.len() { plane.px[i] = plane.px[i] ^ last.px[i] }
+        for y in 0..gh { for x in 0..gw { levels[y * gw + x] = levels[y * gw + x] << 1 | plane.px[y * plane.stride + x / 32] >> (31 - (x & 31).to_u32()) & 1 } }
+        last = move plane
+    }
+    for m in 0..gh.to_i64() {
+        for n in 0..gw.to_i64() {
+            let x = (gx + m * ry + n * rx) >> 8
+            let y = (gy + m * rx - n * ry) >> 8
+            let level = std.num.min(levels[m.to_u64() * gw + n.to_u64()].to_u64(), pats.len() - 1)
+            jb_charge(mut budget, 8)?
+            jb_compose(mut out, glyphs[pats[level].to_u64()], x, y, op)
+        }
+    }
+}

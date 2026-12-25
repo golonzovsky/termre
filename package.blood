@@ -1,0 +1,13 @@
+Package {
+    name: "re"
+    version: "0.16.0"
+    src: "re"
+    entry: "re.main"
+    deps: [
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "gfx", source: .Git { url: "https://github.com/rassul-red/napkin-canvas.git", rev: "540dd75773fc2e11c77b47d7dc47c6c49dc617ca", path: "pkg/gfx" } }
+        Dep { name: "ot", source: .Git { url: "https://github.com/rassul-red/napkin-canvas.git", rev: "540dd75773fc2e11c77b47d7dc47c6c49dc617ca", path: "pkg/ot" } }
+        Dep { name: "ras", source: .Git { url: "https://github.com/rassul-red/napkin-canvas.git", rev: "540dd75773fc2e11c77b47d7dc47c6c49dc617ca", path: "pkg/ras" } }
+    ]
+}

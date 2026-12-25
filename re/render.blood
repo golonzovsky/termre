@@ -1,0 +1,826 @@
+namespace re
+
+@derive(Copy)
+pub struct GState {
+    fill: gfx.Color = gfx.BLACK
+    stroke: gfx.Color = gfx.BLACK
+    lw: f32 = 1.0
+    cap: i32 = 0
+    join: i32 = 0
+    miter: f32 = 10.0
+    font: i64 = -1
+    fs: f64 = 0.0
+    tc: f64 = 0.0
+    tw: f64 = 0.0
+    th: f64 = 1.0
+    tl: f64 = 0.0
+    rise: f64 = 0.0
+    tr: i64 = 0
+    fill_cs: i64 = -1
+    dash: i64 = -1
+    fill_pat: i64 = -1
+    blend: i32 = 3
+    stroke_cs: i64 = -1
+}
+
+pub struct Stats {
+    glyphs: u64 = 0
+    missing: u64 = 0
+    images: u64 = 0
+    drawn: u64 = 0
+    shadings: u64 = 0
+    fonts_failed: u64 = 0
+    errors: u64 = 0
+}
+
+pub struct Interp {
+    canvas: ras.Canvas
+    store: ras.Store
+    gs: GState
+    stack: Vec<GState>
+    path: gfx.Path
+    clip: u8
+    cx: f32
+    cy: f32
+    tm: [f64; 6]
+    tlm: [f64; 6]
+    fonts: Vec<Font>
+    font_ids: Map<u32, u64>
+    glyph_ids: Map<u64, u64>
+    glyph_paths: Vec<gfx.Path>
+    image_ids: Map<u32, gfx.Image>
+    spaces: Vec<Cs>
+    dashes: Vec<Vec<f32>>
+    shades: Vec<Shade>
+    base: gfx.Matrix
+    phases: Vec<f32>
+    outline: ot.Outline
+    stats: Stats
+    depth: u64
+}
+
+const ID6: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+fn mul6(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
+fn css6(m: [f64; 6]) -> gfx.Matrix {
+    gfx.Matrix.css([m[0].to_f32(), m[1].to_f32(), m[2].to_f32(), m[3].to_f32(), m[4].to_f32(), m[5].to_f32()])
+}
+
+fn arg(args: [Val], i: u64) -> f64 {
+    if i < args.len() { args[i].num() } else { 0.0 }
+}
+
+fn argf(args: [Val], i: u64) -> f32 { arg(args, i).to_f32() }
+
+fn gray(v: f64) -> gfx.Color {
+    let x = v.to_f32()
+    gfx.Color { r: x, g: x, b: x }
+}
+
+fn cmyk(c: f64, m: f64, y: f64, k: f64) -> gfx.Color {
+    gfx.Color {
+        r: (1.0 - std.num.min(1.0f64, c + k)).to_f32(),
+        g: (1.0 - std.num.min(1.0f64, m + k)).to_f32(),
+        b: (1.0 - std.num.min(1.0f64, y + k)).to_f32(),
+    }
+}
+
+fn color_of(args: [Val], old: gfx.Color) -> gfx.Color {
+    let n = args.len()
+    if n > 0 && !(args[n - 1] is .Num(_)) { return old }
+    let c = if n == 1 { gray(arg(args, 0)) }
+        else if n == 3 { gfx.Color { r: argf(args, 0), g: argf(args, 1), b: argf(args, 2) } }
+        else if n == 4 { cmyk(arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3)) }
+        else { old }
+    gfx.Color { a: old.a, ..c }
+}
+
+fn vat(v: [f64], i: u64) -> f64 { if i < v.len() { v[i] } else { 0.0 } }
+
+fn plain(kind: u8, v: [f64], old: gfx.Color) -> gfx.Color {
+    let c = if kind == 1 { gfx.Color { r: vat(v, 0).to_f32(), g: vat(v, 1).to_f32(), b: vat(v, 2).to_f32() } }
+        else if kind == 2 { cmyk(vat(v, 0), vat(v, 1), vat(v, 2), vat(v, 3)) }
+        else if kind == 5 { gray(vat(v, 0) / 100.0) }
+        else { gray(vat(v, 0)) }
+    gfx.Color { a: old.a, ..c }
+}
+
+/// The colour of components `v` in colour space `cs`.
+pub fn cs_color(cs: Cs, v: [f64], old: gfx.Color) -> gfx.Color {
+    if v.len() == 0 { return old }
+    if cs.kind == 3 {
+        let i = v[0].to_u64()
+        let step: u64 = if cs.base == 1 { 3 } else if cs.base == 2 { 4 } else { 1 }
+        let c: Vec<f64> = []
+        for k in 0..step { c.push(at_or(cs.lookup, i * step + k).to_f64() / 255.0) }
+        return plain(cs.base, c, old)
+    }
+    if cs.kind == 4 {
+        if cs.has_fn {
+            let t = std.f64.pow(std.num.clamp(v[0], 0.0f64, 1.0f64), cs.expo)
+            let c: Vec<f64> = []
+            for k in 0..cs.c1.len() { c.push(cs.c0[k] + t * (cs.c1[k] - cs.c0[k])) }
+            return plain(cs.alt, c, old)
+        }
+        let m: f64 = 0.0
+        for x in v { if x > m { m = x } }
+        return plain(0, [1.0 - m], old)
+    }
+    plain(cs.kind, v, old)
+}
+
+fn space_color(cs: Cs, args: [Val], old: gfx.Color) -> gfx.Color {
+    let n = args.len()
+    if n == 0 || !(args[n - 1] is .Num(_)) { return old }
+    let v: Vec<f64> = []
+    for a in args { v.push(a.num()) }
+    cs_color(cs, v, old)
+}
+
+fn Interp.set_space(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, args: [Val]) -> i64 fails { pdf.Error } {
+    if args.len() == 0 { return -1 }
+    let cs = inline_cs(mut p, res, args[0])?
+    it.spaces.push(move cs)
+    (it.spaces.len() - 1).to_i64()
+}
+
+pub fn Interp.new(w: i32, h: i32) -> Interp {
+    Interp {
+        canvas: ras.Canvas.on(w, h, gfx.WHITE),
+        store: ras.Store.new(),
+        gs: GState {},
+        stack: [],
+        path: gfx.Path.new(),
+        clip: 0,
+        cx: 0.0,
+        cy: 0.0,
+        tm: ID6,
+        tlm: ID6,
+        fonts: [],
+        font_ids: Map.new(),
+        glyph_ids: Map.new(),
+        glyph_paths: [],
+        image_ids: Map.new(),
+        spaces: [],
+        dashes: [],
+        shades: [],
+        base: gfx.IDENTITY,
+        phases: [],
+        outline: ot.Outline.new(),
+        stats: Stats {},
+        depth: 0,
+    }
+}
+
+fn Interp.fill_paint(it: Interp) -> gfx.Paint {
+    gfx.Paint { blend: it.gs.blend, ..gfx.Paint.fill(it.gs.fill) }
+}
+
+fn Interp.stroke_paint(it: Interp, color: gfx.Color, width: f32) -> gfx.Paint {
+    let p = gfx.Paint { cap: it.gs.cap, join: it.gs.join, miter: it.gs.miter, blend: it.gs.blend, ..gfx.Paint.stroke(color, width) }
+    if it.gs.dash >= 0 {
+        let i = it.gs.dash.to_u64()
+        p.dash = gfx.Dash.new(it.dashes[i], it.phases[i])
+    }
+    p
+}
+
+fn Interp.paint(mut it: Interp, fill: bool, stroke: bool, even_odd: bool) {
+    if fill {
+        it.path.set_even_odd(even_odd)
+        if it.gs.fill_pat >= 0 {
+            let s = it.gs.fill_pat.to_u64()
+            let local = match it.canvas.matrix().invert() {
+                .Some(inv) => inv.concat(it.base).concat(css6(it.shades[s].m)),
+                .None => gfx.IDENTITY,
+            }
+            let paint = gfx.Paint { blend: it.gs.blend, shader: it.shades[s].shader(local), ..gfx.Paint.fill(gfx.Color { a: it.gs.fill.a, ..gfx.BLACK }) }
+            it.canvas.draw_path(it.path, paint, it.store)
+        } else {
+            it.canvas.draw_path(it.path, it.fill_paint(), it.store)
+        }
+    }
+    if stroke {
+        it.canvas.draw_path(it.path, it.stroke_paint(it.gs.stroke, it.gs.lw), it.store)
+    }
+    if it.clip != 0 {
+        it.path.set_even_odd(it.clip == 2)
+        it.canvas.clip_path(it.path, false, true)
+        it.clip = 0
+    }
+    it.path.clear()
+}
+
+fn Interp.set_font(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) needs { std.sys.Fs } fails { pdf.Error } {
+    it.gs.font = -1
+    let .Some(r) = res else { return }
+    let .Some(fonts) = p.get(r, "Font")? else { return }
+    let num = p.ref_num(fonts, name)
+    if num != 0 {
+        if it.font_ids.lookup(num) is .Some(i) {
+            it.gs.font = i.to_i64()
+            return
+        }
+    }
+    let .Some(f) = p.get(fonts, name)? else { return }
+    let font = load_font(mut p, f)?
+    if font.loaded is .None && !font.type3 && font.t1 is .None { it.stats.fonts_failed += 1 }
+    it.fonts.push(move font)
+    let i = it.fonts.len() - 1
+    if num != 0 { it.font_ids.insert(num, i) }
+    it.gs.font = i.to_i64()
+}
+
+fn Interp.glyph_path(mut it: Interp, fi: u64, gid: u32) -> Option<u64> {
+    let key = fi * 4_294_967_296 + gid.to_u64()
+    if it.glyph_ids.lookup(key) is .Some(i) { return .Some(i) }
+    if it.fonts[fi].t1 is .Some(t) {
+        let shape = gfx.Path.new()
+        if gid == 0 || !t.glyph(gid.to_u64() - 1, mut shape) { return .None }
+        it.glyph_paths.push(move shape)
+        let at = it.glyph_paths.len() - 1
+        it.glyph_ids.insert(key, at)
+        return .Some(at)
+    }
+    let .Some(l) = it.fonts[fi].loaded else { return .None }
+    if !l.face.outline(l.at, gid, mut it.outline) { return .None }
+    let path = gfx.Path.new()
+    let k: u64 = 0
+    let pts = it.outline.points.view_of()
+    for v in it.outline.verbs {
+        if v == ot.MOVE {
+            path.move_to(pts[k], pts[k + 1])
+            k += 2
+        } else if v == ot.LINE {
+            path.line_to(pts[k], pts[k + 1])
+            k += 2
+        } else if v == ot.QUAD {
+            path.quad_to(pts[k], pts[k + 1], pts[k + 2], pts[k + 3])
+            k += 4
+        } else if v == ot.CUBIC {
+            path.cubic_to(pts[k], pts[k + 1], pts[k + 2], pts[k + 3], pts[k + 4], pts[k + 5])
+            k += 6
+        } else { path.close() }
+    }
+    it.glyph_paths.push(move path)
+    let i = it.glyph_paths.len() - 1
+    it.glyph_ids.insert(key, i)
+    .Some(i)
+}
+
+fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails { pdf.Error } {
+    if it.gs.font < 0 { return }
+    let fi = it.gs.font.to_u64()
+    let composite = it.fonts[fi].composite
+    let units = it.fonts[fi].units
+    let fs = it.gs.fs
+    let i: u64 = 0
+    while i < s.len() {
+        let code: u32 = s[i].to_u32()
+        i += 1
+        if composite {
+            if i >= s.len() { break }
+            code = code * 256 + s[i].to_u32()
+            i += 1
+        }
+        let (gid, w) = it.fonts[fi].lookup(code)
+        if it.fonts[fi].type3 {
+            if it.fonts[fi].procs[(code & 255).to_u64()] is .Some(proc) {
+                if it.depth < 8 {
+                    let body = p.stream(proc)?
+                    let fres = it.fonts[fi].res
+                    let saved = it.gs
+                    let tm = it.tm
+                    let tlm = it.tlm
+                    it.canvas.save()
+                    it.canvas.concat(css6(it.tm))
+                    it.canvas.concat(css6([fs * it.gs.th, 0.0, 0.0, fs, 0.0, it.gs.rise]))
+                    it.canvas.concat(css6(it.fonts[fi].matrix))
+                    it.depth += 1
+                    it.run(mut p, fres, body)?
+                    it.depth -= 1
+                    it.canvas.restore(it.store)
+                    it.gs = saved
+                    it.tm = tm
+                    it.tlm = tlm
+                    it.stats.glyphs += 1
+                }
+            }
+        } else if it.gs.tr != 3 && it.gs.tr != 7 {
+            match it.glyph_path(fi, gid) {
+                .Some(gi) => {
+                    it.stats.glyphs += 1
+                    it.canvas.save()
+                    it.canvas.concat(css6(it.tm))
+                    it.canvas.concat(css6([fs * it.gs.th, 0.0, 0.0, fs, 0.0, it.gs.rise]))
+                    it.canvas.concat(gfx.Matrix.scale(1.0 / units, 1.0 / units))
+                    let tr = it.gs.tr & 3
+                    if tr == 0 || tr == 2 { it.canvas.draw_path(it.glyph_paths[gi], it.fill_paint(), it.store) }
+                    if (tr == 1 || tr == 2) && fs != 0.0 {
+                        let w = it.gs.lw * units / std.f64.abs(fs).to_f32()
+                        it.canvas.draw_path(it.glyph_paths[gi], it.stroke_paint(it.gs.stroke, w), it.store)
+                    }
+                    it.canvas.restore(it.store)
+                },
+                .None => { it.stats.missing += 1 },
+            }
+        }
+        let sp = if !composite && code == 32 { it.gs.tw } else { 0.0 }
+        it.tm = mul6([1.0, 0.0, 0.0, 1.0, (w * fs + it.gs.tc + sp) * it.gs.th, 0.0], it.tm)
+    }
+}
+
+fn Interp.next_line(mut it: Interp, tx: f64, ty: f64) {
+    it.tlm = mul6([1.0, 0.0, 0.0, 1.0, tx, ty], it.tlm)
+    it.tm = it.tlm
+}
+
+fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) needs { std.sys.Fs } fails { pdf.Error } {
+    let .Some(r) = res else { return }
+    let .Some(xs) = p.get(r, "XObject")? else { return }
+    let .Some(x) = p.get(xs, name)? else { return }
+    if !p.name_of(x, "Subtype")?.contains("Form") {
+        let num = p.ref_num(xs, name)
+        if num != 0 {
+            if it.image_ids.lookup(num) is .Some(img) {
+                it.blit(img)
+                return
+            }
+        }
+        match load_image(mut p, res, x, it.gs.fill, 0)? {
+            .Some(pix) => {
+                let img = it.store.image(pix.w, pix.h, false, pix.px)
+                it.store.make_mipmaps(img)
+                let stencil = match p.get(x, "ImageMask")? {
+                    .Some(v) => p.kind(v) is .Bool(true),
+                    .None => false,
+                }
+                if num != 0 && !stencil { it.image_ids.insert(num, img) }
+                it.blit(img)
+            },
+            .None => { it.stats.images += 1 },
+        }
+        return
+    }
+    it.form(mut p, res, x)?
+}
+
+fn Interp.form(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId) needs { std.sys.Fs } fails { pdf.Error } {
+    if it.depth > 12 { return }
+    let body = p.stream(x)?
+    let inner: Option<pdf.ObjId> = p.get(x, "Resources")?
+    if inner is .None { inner = res }
+    let saved = it.gs
+    it.canvas.save()
+    if p.get(x, "Matrix")? is .Some(m) {
+        let v = p.nums(m)?
+        if v.len() == 6 { it.canvas.concat(css6([v[0], v[1], v[2], v[3], v[4], v[5]])) }
+    }
+    if p.get(x, "BBox")? is .Some(b) {
+        let v = p.nums(b)?
+        if v.len() == 4 {
+            let r0 = gfx.Rect.xywh(v[0].to_f32(), v[1].to_f32(), (v[2] - v[0]).to_f32(), (v[3] - v[1]).to_f32())
+            it.canvas.clip_rect(r0, false, true)
+        }
+    }
+    it.depth += 1
+    it.run(mut p, inner, body)?
+    it.depth -= 1
+    it.canvas.restore(it.store)
+    it.gs = saved
+}
+
+fn Interp.shading(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) fails { pdf.Error } {
+    let .Some(r) = res else { return }
+    let .Some(all) = p.get(r, "Shading")? else { return }
+    let .Some(sh) = p.get(all, name)? else { return }
+    match load_shade(mut p, res, sh)? {
+        .Some(s) => {
+            let paint = gfx.Paint { shader: s.shader(gfx.IDENTITY), ..gfx.Paint.fill(gfx.Color { a: it.gs.fill.a, ..gfx.BLACK }) }
+            it.canvas.draw_paint(paint, it.store)
+        },
+        .None => { it.stats.shadings += 1 },
+    }
+}
+
+/// The index of shading pattern `name`, or -1 for a pattern that cannot be drawn.
+fn Interp.pattern(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) -> i64 fails { pdf.Error } {
+    let .Some(r) = res else { return -1 }
+    let .Some(all) = p.get(r, "Pattern")? else { return -1 }
+    let .Some(pat) = p.get(all, name)? else { return -1 }
+    if p.num_of(pat, "PatternType", 0.0)? != 2.0 {
+        it.stats.shadings += 1
+        return -1
+    }
+    let .Some(sh) = p.get(pat, "Shading")? else { return -1 }
+    let .Some(s) = load_shade(mut p, res, sh)? else {
+        it.stats.shadings += 1
+        return -1
+    }
+    if p.get(pat, "Matrix")? is .Some(m) {
+        let v = p.nums(m)?
+        if v.len() == 6 { s.m = [v[0], v[1], v[2], v[3], v[4], v[5]] }
+    }
+    it.shades.push(move s)
+    (it.shades.len() - 1).to_i64()
+}
+
+fn Interp.blit(mut it: Interp, img: gfx.Image) {
+    if img.is_none() { return }
+    let w = img.w.to_f32()
+    let h = img.h.to_f32()
+    let r = gfx.Rect.xywh(0.0, 0.0, w, h)
+    it.stats.drawn += 1
+    it.canvas.save()
+    it.canvas.concat(gfx.Matrix.css([1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0]))
+    it.canvas.draw_image(img, r, r, gfx.MIPMAP, false, gfx.Paint { blend: it.gs.blend, ..gfx.Paint.fill(gfx.Color { r: 1.0, g: 1.0, b: 1.0, a: it.gs.fill.a }) }, it.store)
+    it.canvas.restore(it.store)
+}
+
+fn inline_cs(mut p: Pdf, res: Option<pdf.ObjId>, v: Val) -> Cs fails { pdf.Error } {
+    match v {
+        .Name(nm) => {
+            let k = cs_by_name(nm)
+            if k >= 0 { return cs_simple(k.to_u8()) }
+            if res is .Some(r) {
+                if p.get(r, "ColorSpace")? is .Some(d) {
+                    if p.get(d, nm)? is .Some(c) { return colorspace(mut p, res, c, 0)? }
+                }
+            }
+            cs_simple(0)
+        },
+        .Arr(items) => {
+            if items.len() >= 4 {
+                let base: u8 = match items[1] {
+                    .Name(b) => std.num.max(0i32, cs_by_name(b)).to_u8(),
+                    _ => 1,
+                }
+                let lookup: Vec<u8> = match items[3] {
+                    .Str(s) => s.clone(),
+                    _ => [],
+                }
+                return Cs { kind: 3, n: 1, base, lookup }
+            }
+            cs_simple(0)
+        },
+        _ => cs_simple(0),
+    }
+}
+
+fn Interp.inline_image(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, args: [Val], d: [u8], mut at: u64) needs { std.sys.Fs } fails { pdf.Error } {
+    let w: u64 = 0
+    let h: u64 = 0
+    let bpc: u64 = 8
+    let mask = false
+    let inv = false
+    let filter = ""
+    let cs = cs_simple(0)
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let key = name_arg(args, i)
+        if key == "W" || key == "Width" { w = arg(args, i + 1).to_u64() }
+        else if key == "H" || key == "Height" { h = arg(args, i + 1).to_u64() }
+        else if key == "BPC" || key == "BitsPerComponent" { bpc = arg(args, i + 1).to_u64() }
+        else if key == "IM" || key == "ImageMask" { mask = args[i + 1] is .Op("true") }
+        else if key == "CS" || key == "ColorSpace" { cs = inline_cs(mut p, res, args[i + 1])? }
+        else if key == "F" || key == "Filter" {
+            filter = name_arg(args, i + 1)
+            if args[i + 1] is .Arr(fs) { filter = name_arg(fs, 0) }
+        } else if key == "D" || key == "Decode" {
+            if args[i + 1] is .Arr(dv) { inv = arg(dv, 0) > arg(dv, 1) }
+        }
+        i += 2
+    }
+    if at < d.len() && is_ws(d[at]) { at += 1 }
+    let from = at
+    let n = d.len()
+    let row = if mask { (w + 7) / 8 } else { (w * cs.n * bpc + 7) / 8 }
+    if filter == "" && from + row * h <= n { at = from + row * h }
+    while at + 1 < n && !(d[at] == 69 && d[at + 1] == 73 && (at == from || is_ws(d[at - 1])) && (at + 2 >= n || is_ws(d[at + 2]))) { at += 1 }
+    let end = at
+    at = std.num.min(n, at + 2)
+    if w == 0 || h == 0 || w * h > 16_000_000 || end <= from {
+        it.stats.images += 1
+        return
+    }
+    let raw = d[from..end]
+    let px: Vec<u8> = []
+    if filter == "DCT" || filter == "DCTDecode" {
+        match decode_picture(raw) {
+            .Some(pix) => {
+                let img = it.store.image(pix.w, pix.h, false, pix.px)
+                it.store.make_mipmaps(img)
+                it.blit(img)
+            },
+            .None => { it.stats.images += 1 },
+        }
+        return
+    }
+    let data: Vec<u8> = if filter == "" { raw.to_vec() }
+        else if filter == "Fl" || filter == "FlateDecode" { std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options.default()) catch { _ => [] } }
+        else { [] }
+    if data.len() == 0 {
+        it.stats.images += 1
+        return
+    }
+    px = if mask { mask_rgba(w, h, inv, data, it.gs.fill) } else { samples_rgba(cs, w, h, bpc, inv, data) }
+    let img = it.store.image(w.to_i32(), h.to_i32(), false, px)
+    it.store.make_mipmaps(img)
+    it.blit(img)
+}
+
+fn Interp.ext_gstate(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) fails { pdf.Error } {
+    let .Some(r) = res else { return }
+    let .Some(gs) = p.get(r, "ExtGState")? else { return }
+    let .Some(g) = p.get(gs, name)? else { return }
+    if p.get(g, "LW")? is .Some(v) { it.gs.lw = p.num(v).to_f32() }
+    if p.get(g, "ca")? is .Some(v) { it.gs.fill = gfx.Color { a: p.num(v).to_f32(), ..it.gs.fill } }
+    if p.get(g, "CA")? is .Some(v) { it.gs.stroke = gfx.Color { a: p.num(v).to_f32(), ..it.gs.stroke } }
+    if p.get(g, "BM")? is .Some(v0) {
+        let v = if p.kind(v0) is .Array { .. } {
+            let items = p.items(v0)
+            if items.len() == 0 { v0 } else { p.resolve(items[0])? ?? v0 }
+        } else { v0 }
+        let m = bare(p.text(v))
+        it.gs.blend = if m == "Multiply" { gfx.MULTIPLY } else if m == "Screen" { gfx.SCREEN } else if m == "Overlay" { gfx.OVERLAY }
+            else if m == "Darken" { gfx.DARKEN } else if m == "Lighten" { gfx.LIGHTEN } else if m == "ColorDodge" { gfx.COLOR_DODGE }
+            else if m == "ColorBurn" { gfx.COLOR_BURN } else if m == "HardLight" { gfx.HARD_LIGHT } else if m == "SoftLight" { gfx.SOFT_LIGHT }
+            else if m == "Difference" { gfx.DIFFERENCE } else if m == "Exclusion" { gfx.EXCLUSION } else if m == "Hue" { gfx.HUE }
+            else if m == "Saturation" { gfx.SATURATION } else if m == "Color" { gfx.COLOR } else if m == "Luminosity" { gfx.LUMINOSITY }
+            else { gfx.SRC_OVER }
+    }
+}
+
+fn name_arg(args: [Val], i: u64) -> str {
+    if i < args.len() {
+        if args[i] is .Name(n) { return n.clone() }
+    }
+    ""
+}
+
+fn Interp.exec(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, op: str, args: [Val]) needs { std.sys.Fs } fails { pdf.Error } {
+    if op == "m" {
+        it.cx = argf(args, 0)
+        it.cy = argf(args, 1)
+        it.path.move_to(it.cx, it.cy)
+    } else if op == "l" {
+        it.cx = argf(args, 0)
+        it.cy = argf(args, 1)
+        it.path.line_to(it.cx, it.cy)
+    } else if op == "c" {
+        it.path.cubic_to(argf(args, 0), argf(args, 1), argf(args, 2), argf(args, 3), argf(args, 4), argf(args, 5))
+        it.cx = argf(args, 4)
+        it.cy = argf(args, 5)
+    } else if op == "v" {
+        it.path.cubic_to(it.cx, it.cy, argf(args, 0), argf(args, 1), argf(args, 2), argf(args, 3))
+        it.cx = argf(args, 2)
+        it.cy = argf(args, 3)
+    } else if op == "y" {
+        it.path.cubic_to(argf(args, 0), argf(args, 1), argf(args, 2), argf(args, 3), argf(args, 2), argf(args, 3))
+        it.cx = argf(args, 2)
+        it.cy = argf(args, 3)
+    } else if op == "h" {
+        it.path.close()
+    } else if op == "re" {
+        let x = argf(args, 0)
+        let y = argf(args, 1)
+        let w = argf(args, 2)
+        let h = argf(args, 3)
+        it.path.move_to(x, y)
+        it.path.line_to(x + w, y)
+        it.path.line_to(x + w, y + h)
+        it.path.line_to(x, y + h)
+        it.path.close()
+        it.cx = x
+        it.cy = y
+    } else if op == "f" || op == "F" { it.paint(true, false, false)
+    } else if op == "f*" { it.paint(true, false, true)
+    } else if op == "S" { it.paint(false, true, false)
+    } else if op == "s" {
+        it.path.close()
+        it.paint(false, true, false)
+    } else if op == "B" { it.paint(true, true, false)
+    } else if op == "B*" { it.paint(true, true, true)
+    } else if op == "b" {
+        it.path.close()
+        it.paint(true, true, false)
+    } else if op == "b*" {
+        it.path.close()
+        it.paint(true, true, true)
+    } else if op == "n" { it.paint(false, false, false)
+    } else if op == "W" { it.clip = 1
+    } else if op == "W*" { it.clip = 2
+    } else if op == "q" {
+        it.canvas.save()
+        it.stack.push(it.gs)
+    } else if op == "Q" {
+        if it.stack.len() > 0 {
+            it.gs = it.stack[it.stack.len() - 1]
+            it.stack.truncate(it.stack.len() - 1)
+            it.canvas.restore(it.store)
+        }
+    } else if op == "cm" {
+        it.canvas.concat(css6([arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3), arg(args, 4), arg(args, 5)]))
+    } else if op == "d" {
+        it.gs.dash = -1
+        if args.len() > 0 {
+            if args[0] is .Arr(items) {
+                let pat: Vec<f32> = []
+                for v in items { pat.push(v.num().to_f32()) }
+                if pat.len() % 2 == 1 { for k in 0..pat.len() { pat.push(pat[k]) } }
+                let total: f32 = 0.0
+                for x in pat { total += x }
+                if pat.len() > 0 && total > 0.0 {
+                    it.dashes.push(move pat)
+                    it.phases.push(argf(args, 1))
+                    it.gs.dash = (it.dashes.len() - 1).to_i64()
+                }
+            }
+        }
+    } else if op == "w" { it.gs.lw = argf(args, 0)
+    } else if op == "J" { it.gs.cap = arg(args, 0).to_i32()
+    } else if op == "j" { it.gs.join = arg(args, 0).to_i32()
+    } else if op == "M" { it.gs.miter = argf(args, 0)
+    } else if op == "g" || op == "G" || op == "rg" || op == "RG" || op == "k" || op == "K" {
+        if op == "g" || op == "rg" || op == "k" {
+            it.gs.fill_pat = -1
+            it.gs.fill_cs = -1
+            it.gs.fill = color_of(args, it.gs.fill)
+        } else {
+            it.gs.stroke_cs = -1
+            it.gs.stroke = color_of(args, it.gs.stroke)
+        }
+    } else if op == "cs" {
+        it.gs.fill_cs = it.set_space(mut p, res, args)?
+        it.gs.fill = gfx.Color { a: it.gs.fill.a, ..gfx.BLACK }
+    } else if op == "CS" {
+        it.gs.stroke_cs = it.set_space(mut p, res, args)?
+        it.gs.stroke = gfx.Color { a: it.gs.stroke.a, ..gfx.BLACK }
+    } else if op == "scn" && args.len() > 0 && args[args.len() - 1] is .Name(_) {
+        it.gs.fill_pat = it.pattern(mut p, res, name_arg(args, args.len() - 1))?
+    } else if op == "sc" || op == "scn" {
+        it.gs.fill_pat = -1
+        it.gs.fill = if it.gs.fill_cs >= 0 { space_color(it.spaces[it.gs.fill_cs.to_u64()], args, it.gs.fill) } else { color_of(args, it.gs.fill) }
+    } else if op == "SC" || op == "SCN" {
+        it.gs.stroke = if it.gs.stroke_cs >= 0 { space_color(it.spaces[it.gs.stroke_cs.to_u64()], args, it.gs.stroke) } else { color_of(args, it.gs.stroke) }
+    } else if op == "gs" { it.ext_gstate(mut p, res, name_arg(args, 0))?
+    } else if op == "BT" {
+        it.tm = ID6
+        it.tlm = ID6
+    } else if op == "Tc" { it.gs.tc = arg(args, 0)
+    } else if op == "Tw" { it.gs.tw = arg(args, 0)
+    } else if op == "Tz" { it.gs.th = arg(args, 0) / 100.0
+    } else if op == "TL" { it.gs.tl = arg(args, 0)
+    } else if op == "Ts" { it.gs.rise = arg(args, 0)
+    } else if op == "Tr" { it.gs.tr = arg(args, 0).to_i64()
+    } else if op == "Tf" {
+        it.gs.fs = arg(args, 1)
+        it.set_font(mut p, res, name_arg(args, 0))?
+    } else if op == "Td" { it.next_line(arg(args, 0), arg(args, 1))
+    } else if op == "TD" {
+        it.gs.tl = -arg(args, 1)
+        it.next_line(arg(args, 0), arg(args, 1))
+    } else if op == "Tm" {
+        it.tlm = [arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3), arg(args, 4), arg(args, 5)]
+        it.tm = it.tlm
+    } else if op == "T*" { it.next_line(0.0, -it.gs.tl)
+    } else if op == "Tj" || op == "'" || op == "\"" {
+        let at: u64 = 0
+        if op == "'" { it.next_line(0.0, -it.gs.tl) }
+        if op == "\"" {
+            it.gs.tw = arg(args, 0)
+            it.gs.tc = arg(args, 1)
+            it.next_line(0.0, -it.gs.tl)
+            at = 2
+        }
+        if at < args.len() {
+            if args[at] is .Str(s) { it.show(mut p, s)? }
+        }
+    } else if op == "TJ" {
+        if args.len() > 0 {
+            if args[0] is .Arr(items) {
+                for v in items {
+                    match v {
+                        .Str(s) => it.show(mut p, s)?,
+                        .Num(n) => { it.tm = mul6([1.0, 0.0, 0.0, 1.0, -n / 1000.0 * it.gs.fs * it.gs.th, 0.0], it.tm) },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    } else if op == "Do" { it.xobject(mut p, res, name_arg(args, 0))?
+    } else if op == "sh" { it.shading(mut p, res, name_arg(args, 0))? }
+}
+
+pub fn Interp.run(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, d: [u8]) needs { std.sys.Fs } fails { pdf.Error } {
+    let at: u64 = 0
+    let args: Vec<Val> = []
+    loop {
+        let v = next_val(d, mut at)
+        if v is .End { break }
+        if v is .Op(name) {
+            if name == "ID" {
+                it.inline_image(mut p, res, args, d, mut at)?
+            } else {
+                let done = try it.exec(mut p, res, name, args)
+                if done is .Err(_) { it.stats.errors += 1 }
+            }
+            args.clear()
+        } else {
+            args.push(move v)
+        }
+    }
+}
+
+fn Interp.annots(mut it: Interp, mut p: Pdf, page: Page) needs { std.sys.Fs } fails { pdf.Error } {
+    let .Some(all) = p.get(page.obj, "Annots")? else { return }
+    for item in p.items(all) {
+        let .Some(a) = p.resolve(item)? else { continue }
+        let flags = p.num_of(a, "F", 0.0)?.to_u64()
+        if (flags & 2) != 0 || (flags & 32) != 0 { continue }
+        if p.name_of(a, "Subtype")?.contains("Popup") { continue }
+        let .Some(ap) = p.get(a, "AP")? else { continue }
+        let .Some(n0) = p.get(ap, "N")? else { continue }
+        let n = if p.kind(n0) is .Stream { .. } { n0 } else {
+            let state = bare(p.name_of(a, "AS")?)
+            let .Some(s) = p.get(n0, state)? else { continue }
+            s
+        }
+        if !(p.kind(n) is .Stream { .. }) { continue }
+        let .Some(rc) = p.get(a, "Rect")? else { continue }
+        let rect = p.nums(rc)?
+        if rect.len() != 4 { continue }
+        let bb: Vec<f64> = match p.get(n, "BBox")? {
+            .Some(b) => p.nums(b)?,
+            .None => [],
+        }
+        if bb.len() != 4 { continue }
+        let m: [f64; 6] = ID6
+        if p.get(n, "Matrix")? is .Some(mv) {
+            let v = p.nums(mv)?
+            if v.len() == 6 { m = [v[0], v[1], v[2], v[3], v[4], v[5]] }
+        }
+        let x0: f64 = 1.0e30
+        let y0: f64 = 1.0e30
+        let x1: f64 = -1.0e30
+        let y1: f64 = -1.0e30
+        for k in 0..4u64 {
+            let px = if k % 2 == 0 { bb[0] } else { bb[2] }
+            let py = if k < 2 { bb[1] } else { bb[3] }
+            let tx = px * m[0] + py * m[2] + m[4]
+            let ty = px * m[1] + py * m[3] + m[5]
+            x0 = std.num.min(x0, tx)
+            y0 = std.num.min(y0, ty)
+            x1 = std.num.max(x1, tx)
+            y1 = std.num.max(y1, ty)
+        }
+        let rx0 = std.num.min(rect[0], rect[2])
+        let ry0 = std.num.min(rect[1], rect[3])
+        let rx1 = std.num.max(rect[0], rect[2])
+        let ry1 = std.num.max(rect[1], rect[3])
+        let sx = if x1 > x0 { (rx1 - rx0) / (x1 - x0) } else { 1.0 }
+        let sy = if y1 > y0 { (ry1 - ry0) / (y1 - y0) } else { 1.0 }
+        it.gs = GState {}
+        it.canvas.save()
+        it.canvas.concat(css6([sx, 0.0, 0.0, sy, rx0 - x0 * sx, ry0 - y0 * sy]))
+        let done = try it.form(mut p, .None, n)
+        if done is .Err(_) { it.stats.errors += 1 }
+        it.canvas.restore(it.store)
+    }
+}
+
+pub fn render_page(mut p: Pdf, n: u64, zoom: f64) -> (image.Image, Stats) needs { std.sys.Fs } fails { pdf.Error } {
+    let page = p.page(n)?
+    let w0 = (page.x1 - page.x0) * zoom
+    let h0 = (page.y1 - page.y0) * zoom
+    let turn = ((page.rotate % 360) + 360) % 360
+    let base: [f64; 6] = [zoom, 0.0, 0.0, -zoom, -page.x0 * zoom, page.y1 * zoom]
+    if turn == 90 { base = mul6(base, [0.0, 1.0, -1.0, 0.0, h0, 0.0]) }
+    else if turn == 180 { base = mul6(base, [-1.0, 0.0, 0.0, -1.0, w0, h0]) }
+    else if turn == 270 { base = mul6(base, [0.0, -1.0, 1.0, 0.0, 0.0, w0]) }
+    let sideways = turn == 90 || turn == 270
+    let w = std.f64.ceil((if sideways { h0 } else { w0 }) - 0.001).to_i32()
+    let h = std.f64.ceil((if sideways { w0 } else { h0 }) - 0.001).to_i32()
+    let it = Interp.new(w, h)
+    it.canvas.set_matrix(css6(base))
+    it.base = css6(base)
+    let body = p.contents(page)?
+    it.run(mut p, page.res, body)?
+    while it.stack.len() > 0 {
+        it.stack.truncate(it.stack.len() - 1)
+        it.canvas.restore(it.store)
+    }
+    it.annots(mut p, page)?
+    let px = it.canvas.pixels(0, 0, w, h)
+    (image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }, it.stats)
+}

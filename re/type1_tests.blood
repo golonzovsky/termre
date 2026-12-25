@@ -1,0 +1,193 @@
+namespace re
+
+const T1_FX: str = "/Users/ax/.claude/jobs/89c090ce/tmp/blood/fx/"
+
+@derive(Copy)
+priv struct T1Box { pts: u64 = 0, ends: u64 = 0, x0: f32 = 1.0e9, y0: f32 = 1.0e9, x1: f32 = -1.0e9, y1: f32 = -1.0e9 }
+
+priv fn t1_box(p: gfx.Path) -> T1Box {
+    let b = T1Box {}
+    let v = p.dump()
+    let i: u64 = 0
+    while i < v.len() {
+        let n: u64 = if v[i] == 3.0 { 3 } else if v[i] == 4.0 { 0 } else { 1 }
+        if n == 0 { b.ends += 1 }
+        for k in 0..n {
+            let x = v[i + 1 + k * 2]
+            let y = v[i + 2 + k * 2]
+            b.x0 = std.num.min(b.x0, x)
+            b.x1 = std.num.max(b.x1, x)
+            b.y0 = std.num.min(b.y0, y)
+            b.y1 = std.num.max(b.y1, y)
+        }
+        b.pts += n
+        i += 1 + n * 2
+    }
+    b
+}
+
+priv fn t1_encrypt(d: [u8], key: u32, lead: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let r = key
+    for i in 0..lead + d.len() {
+        let c = (if i < lead { 0 } else { d[i - lead].to_u32() }) ^ (r >> 8)
+        out.push(c.to_u8())
+        r = ((c + r) * 52845 + 22719) & 0xFFFF
+    }
+    out
+}
+
+priv fn t1_code(mut o: std.bytes.Bytes, head: str, code: [u8], tail: str, iv: i64) {
+    let c = if iv < 0 { code.to_vec() } else { t1_encrypt(code, 4330, iv.to_u64()) }
+    o.push_str("$head ${c.len()} -| ")
+    o.push_bytes(c)
+    o.push_str(tail)
+}
+
+priv fn t1_make(clear: str, iv: i64, hex: bool, glyphs: [(str, Vec<u8>)]) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_str("dup /Private 9 dict dup begin % it's (\n/lenIV $iv def /Subrs 5 array\n")
+    t1_code(mut p, "dup 0", [142, 139, 12, 16, 12, 17, 12, 17, 12, 33, 11], " noaccess put\n", iv)
+    t1_code(mut p, "dup 1", [139, 140, 12, 16, 11], " |\n", iv)
+    t1_code(mut p, "dup 2", [139, 141, 12, 16, 11], " |\n", iv)
+    t1_code(mut p, "dup 4", [143, 10], " |\n", iv)
+    p.push_str("|-\n2 index /CharStrings 9 dict dup begin\n")
+    for (name, code) in glyphs { t1_code(mut p, "/$name", code, " |-\n", iv) }
+    p.push_str("end\nend\n")
+    let e = t1_encrypt(p, 55665, 4)
+    let o = std.bytes.Bytes.new()
+    o.push_str("%!FontType1\n$clear\ncurrentfile eexec\n")
+    if hex { for b in e { o.push_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2)) } } else { o.push_bytes(e) }
+    std.bytes.Bytes.into_vec(move o)
+}
+
+/// hsbw at `sb`, then a square of side 10 at (sb, 0).
+priv fn t1_square(sb: u8) -> Vec<u8> { [139 + sb, 239, 13, 139, 22, 149, 6, 149, 7, 129, 6, 9, 14] }
+
+priv fn t1_one(code: [u8]) -> Option<Vec<f32>> {
+    let t = type1_open(t1_make("", 4, false, [("a", code.to_vec()), ("A", t1_square(5)), ("acute", t1_square(3))]), 0, 0)
+    assert t.ok
+    let p = gfx.Path.new()
+    if t.glyph(0, mut p) { .Some(p.dump()) } else {
+        assert p.is_empty()
+        .None
+    }
+}
+
+test "every fixture opens and draws" {
+    provide { std.sys.Host } {
+        let fonts: u64 = 0
+        for dir in ["t1a", "t1b", "t1c", "t1d"] {
+            for line in (std.sys.Fs.read_text("${T1_FX}${dir}/INFO.txt") catch { std.sys.IoError { .. } => return, std.Malformed { .. } => return }).lines() {
+                let w = line.split(" ")
+                if w.len() < 4 { continue }
+                let d = std.sys.Fs.read("${T1_FX}${dir}/${w[0]}")?
+                let t = type1_open(d, std.num.parse_u64(w[2].replace("Length1=", ""))?, std.num.parse_u64(w[3].replace("Length2=", ""))?)
+                assert t.ok && t.names.len() > 0 && t.builtin.len() == 256
+                assert t.index_of("no such glyph") == -1
+                for i in 0..t.names.len() {
+                    let p = gfx.Path.new()
+                    assert t.glyph(i, mut p)
+                    assert t.names[i] == ".notdef" || t.names[i] == "space" || t.names[i] == "nbspace" || !p.is_empty()
+                    assert t.index_of(t.names[i]) == i.to_i64()
+                }
+                if dir == "t1b" {
+                    let used: u64 = 0
+                    for n in t.builtin { if n != "" && t.index_of(n) >= 0 { used += 1 } }
+                    assert used > 0
+                }
+                for (a, b) in [(0u64, 0u64), (7, 9), (0, d.len() / 2), (d.len() * 2, d.len() * 2)] { assert type1_open(d, a, b).names == t.names }
+                fonts += 1
+            }
+        }
+        assert fonts == 39
+    }
+}
+
+/// Points and bounds from mupdf, which hints and repeats the first point to close a contour.
+test "outlines match mupdf" {
+    provide { std.sys.Host } {
+        for (file, name, pts, x0, y0, x1, y1) in [
+            ("t1b/font0", "alpha", 66u64, 40.985f32, -10.742f32, 601.990f32, 442.383f32),
+            ("t1b/font0", "A", 69u64, 34.988, 0.000, 720.993, 715.820),
+            ("t1b/font0", "g", 71u64, 14.999, -205.078, 473.999, 442.383),
+            ("t1b/font7", "fi", 71u64, 26.993, 0.000, 526.993, 705.078),
+            ("t1b/font7", "ampersand", 91u64, 41.992, -22.461, 726.990, 715.820),
+            ("t1c/font0", "egrave", 58u64, 31.998, -14.648, 539.993, 734.375),
+            ("t1c/font0", "A", 36u64, -18.005, 0.000, 778.000, 737.305),
+            ("t1c/font0", "g", 100u64, 29.999, -202.148, 623.001, 537.888),
+        ] {
+            let d = std.sys.Fs.read("${T1_FX}$file.t1") catch { std.sys.IoError { .. } => return }
+            let t = type1_open(d, 0, 0)
+            let p = gfx.Path.new()
+            assert t.glyph(t.index_of(name).to_u64(), mut p)
+            let b = t1_box(p)
+            assert b.pts <= pts && b.pts + b.ends >= pts
+            assert (b.x0 - x0).abs() < 1.0 && (b.y0 - y0).abs() < 1.0 && (b.x1 - x1).abs() < 1.0 && (b.y1 - y1).abs() < 1.0
+        }
+    }
+}
+
+test "encodings and matrix" {
+    let a = [("A", t1_square(5))]
+    let t = type1_open(t1_make("/Encoding StandardEncoding def /FontMatrix [0.0005 0 0 0.002 0.001 0] readonly def", 4, false, a), 0, 0)
+    assert t.ok && t.builtin[65] == "A" && t.builtin[0] == ""
+    let p = gfx.Path.new()
+    assert t.glyph(0, mut p)
+    let b = t1_box(p)
+    assert b.x0 == 3.5 && b.x1 == 8.5 && b.y0 == 0.0 && b.y1 == 20.0
+    let own = "/Notice (a \\) /Encoding StandardEncoding def) def /Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 7 /A put\ndup 8#101 /B put dup 300 /C put\nreadonly def"
+    for iv in [-1i64, 0, 4] {
+        for hex in [false, true] {
+            let t = type1_open(t1_make(own, iv, hex, a), 0, 0)
+            assert t.ok && t.names == ["A"] && t.builtin[7] == "A" && t.builtin[65] == "B" && t.builtin[66] == ""
+            let p = gfx.Path.new()
+            assert t.glyph(0, mut p) && p.dump() == [0.0, 5.0, 0.0, 1.0, 15.0, 0.0, 1.0, 15.0, 10.0, 1.0, 5.0, 10.0, 4.0]
+        }
+    }
+}
+
+test "flex becomes two curves" {
+    let code: Vec<u8> = [139, 239, 13, 149, 4, 140, 10]
+    for (dx, dy) in [(149u8, 139u8), (129, 140), (144, 141), (144, 139), (144, 139), (144, 137), (149, 138)] { for b in [dx, dy, 21, 141, 10] { code.push(b) } }
+    for b in [189u8, 169, 149, 139, 10, 9, 14] { code.push(b) }
+    let .Some(v) = t1_one(code) else { assert false; return }
+    assert v == [0.0, 0.0, 10.0, 3.0, 0.0, 11.0, 5.0, 13.0, 10.0, 13.0, 3.0, 15.0, 13.0, 20.0, 11.0, 30.0, 10.0, 4.0]
+}
+
+test "seac places the accent" {
+    let .Some(v) = t1_one([144, 239, 13, 142, 159, 179, 204, 247, 86, 12, 6]) else { assert false; return }
+    assert v[0..3] == [0.0, 5.0, 0.0] && v.len() == 26 && v[13..16] == [0.0, 25.0, 40.0]
+    assert t1_one([144, 239, 13, 142, 159, 179, 204, 139, 12, 6]).is_none()
+}
+
+test "hint replacement, unknown othersubrs, div and implicit close" {
+    let .Some(v) = t1_one([139, 239, 13, 159, 141, 140, 142, 12, 16, 12, 17, 12, 12, 159, 141, 238, 12, 16, 12, 17, 12, 17, 21, 149, 6, 149, 141, 12, 12, 22, 149, 7, 14]) else { assert false; return }
+    assert v == [0.0, 10.0, 20.0, 1.0, 20.0, 20.0, 4.0, 0.0, 25.0, 20.0, 1.0, 25.0, 30.0, 4.0]
+}
+
+test "bad charstrings are refused" {
+    let bad: Vec<Vec<u8>> = [[143, 10], [149, 10], [138, 10], [10], [5], [139, 5], [255, 1], [247], [12], [12, 99], [2], [140, 139, 12, 12], [12, 17], [149, 139, 12, 16], [139, 141, 12, 16], [142, 139, 12, 16], [139, 140, 12, 16, 139, 139, 139, 142, 139, 12, 16], [255, 127, 255, 255, 255, 6]]
+    for b in bad { assert t1_one(b).is_none() }
+    assert t1_one(Vec.filled(400, 139u8)).is_none()
+}
+
+test "garbage and truncation never trap" {
+    assert !type1_open([], 0, 0).ok && !type1_open([], 5, 5).ok
+    for s in ["eexec", "eexec ", "x eexec abc", "currentfile eexec\n0123456789", "/Encoding", "/FontMatrix [", "/Encoding 256 array dup", "(((", "/Encoding ( \\"] { assert !type1_open(std.bytes.of_str(s), 0, 0).ok }
+    let d = t1_make("/FontMatrix [0.001 0 0 0.001 0 0] def /Encoding 256 array dup 7 /A put def", 4, false, [("a", [144, 239, 13, 142, 159, 179, 204, 247, 86, 12, 6]), ("A", t1_square(5)), ("acute", t1_square(3))])
+    for n in 0..d.len() {
+        let t = type1_open(d[0..n], 0, 0)
+        for i in 0..=t.names.len() { t.glyph(i, mut gfx.Path.new()) }
+    }
+    assert !type1_open(d[0..d.len() / 2], 0, 0).ok
+    for i in 0..d.len() {
+        for x in [1u8, 16, 128, 255] {
+            let bad = d.clone()
+            bad[i] = bad[i] ^ x
+            let t = type1_open(bad, i, x.to_u64())
+            assert t.builtin.len() == 256 && !t.glyph(t.names.len(), mut gfx.Path.new())
+            for g in 0..t.names.len() { t.glyph(g, mut gfx.Path.new()) }
+        }
+    }
+}

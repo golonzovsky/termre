@@ -1,0 +1,57 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "brotli"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6"
+      path: "pkg/brotli"
+    }
+    LockedDep {
+      name: "gfx"
+      url: "https://github.com/rassul-red/napkin-canvas.git"
+      version: "0.1.0"
+      commit: "540dd75773fc2e11c77b47d7dc47c6c49dc617ca"
+      hash: "blake3:a5e771dd8b9965898335bf30a3c755e539be3743c388e77a0b53da94c546b6aa"
+      path: "pkg/gfx"
+    }
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "ot"
+      url: "https://github.com/rassul-red/napkin-canvas.git"
+      version: "0.1.0"
+      commit: "540dd75773fc2e11c77b47d7dc47c6c49dc617ca"
+      hash: "blake3:e3537c09679fc38325fd670265f96aaf2a1f03df1ab70bc4500d0e8f6ed83a0b"
+      path: "pkg/ot"
+      deps: ["brotli"]
+    }
+    LockedDep {
+      name: "pdf"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:f488145d49f3458175f7d03f1e3c19286a8c85e129f0f74a3287860a8172c825"
+      path: "pkg/pdf"
+    }
+    LockedDep {
+      name: "ras"
+      url: "https://github.com/rassul-red/napkin-canvas.git"
+      version: "0.1.0"
+      commit: "540dd75773fc2e11c77b47d7dc47c6c49dc617ca"
+      hash: "blake3:433dc59d115e0762e90766844300cced5563ce2b435adc1c92fbd3b5b661c63e"
+      path: "pkg/ras"
+      deps: ["gfx", "image", "ot"]
+    }
+  ]
+}

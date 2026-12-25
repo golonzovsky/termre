@@ -1,0 +1,409 @@
+namespace re
+
+/// kind: 0 gray, 1 rgb, 2 cmyk, 3 indexed, 4 tint (0 is paper), 5 Lab (lightness only).
+pub struct Cs {
+    kind: u8
+    n: u64
+    base: u8
+    lookup: Vec<u8>
+    alt: u8 = 0
+    c0: Vec<f64> = []
+    c1: Vec<f64> = []
+    expo: f64 = 1.0
+    has_fn: bool = false
+}
+
+pub struct Pix {
+    w: i32
+    h: i32
+    px: Vec<u8>
+}
+
+pub fn cs_simple(kind: u8) -> Cs {
+    let n: u64 = if kind == 1 { 3 } else if kind == 2 { 4 } else if kind == 5 { 3 } else { 1 }
+    Cs { kind, n, base: 0, lookup: [] }
+}
+
+pub fn cs_by_name(nm: str) -> i32 {
+    if nm == "DeviceGray" || nm == "G" || nm == "CalGray" { return 0 }
+    if nm == "DeviceRGB" || nm == "RGB" || nm == "CalRGB" { return 1 }
+    if nm == "DeviceCMYK" || nm == "CMYK" { return 2 }
+    -1
+}
+
+pub fn Pdf.bytes(p: Pdf, id: pdf.ObjId) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match pdf.arena_get(p.doc.arena, id) {
+        .Str(s) => pdf.push_span(mut out, p.data, p.doc.arena.pool(), p.doc.objstm_pool.view_of(), s),
+        _ => {},
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Pdf.raw_stream(p: Pdf, id: pdf.ObjId) -> Vec<u8> {
+    let .Stream { data_start, data_len, .. } = pdf.arena_get(p.doc.arena, id) else { return [] }
+    p.data[data_start..(data_start + data_len)].to_vec()
+}
+
+pub fn colorspace(mut p: Pdf, res: Option<pdf.ObjId>, id: pdf.ObjId, depth: u64) -> Cs fails { pdf.Error } {
+    if p.kind(id) is .Name(_) {
+        let nm = bare(p.text(id))
+        let k = cs_by_name(nm)
+        if k >= 0 { return cs_simple(k.to_u8()) }
+        if depth < 4 {
+            if res is .Some(r) {
+                if p.get(r, "ColorSpace")? is .Some(d) {
+                    if p.get(d, nm)? is .Some(v) { return colorspace(mut p, res, v, depth + 1)? }
+                }
+            }
+        }
+        return cs_simple(0)
+    }
+    let items = p.items(id)
+    if items.len() == 0 { return cs_simple(0) }
+    let .Some(head) = p.resolve(items[0])? else { return cs_simple(0) }
+    let nm = bare(p.text(head))
+    if nm == "ICCBased" && items.len() > 1 {
+        if p.resolve(items[1])? is .Some(s) {
+            let n = p.num_of(s, "N", 3.0)?
+            return cs_simple(if n == 1.0 { 0 } else if n == 4.0 { 2 } else { 1 })
+        }
+    }
+    if (nm == "Indexed" || nm == "I") && items.len() >= 4 && depth < 4 {
+        let base: u8 = 1
+        if p.resolve(items[1])? is .Some(b) { base = colorspace(mut p, res, b, depth + 1)?.kind }
+        let lookup: Vec<u8> = []
+        if p.resolve(items[3])? is .Some(l) {
+            lookup = if p.kind(l) is .Stream { .. } { p.stream(l)? } else { p.bytes(l) }
+        }
+        return Cs { kind: 3, n: 1, base, lookup }
+    }
+    if (nm == "Separation" || nm == "DeviceN") && items.len() > 3 && depth < 4 {
+        let n: u64 = 1
+        if nm == "DeviceN" {
+            if p.resolve(items[1])? is .Some(names) { n = std.num.max(1u64, p.items(names).len()) }
+        }
+        let out = Cs { kind: 4, n, base: 0, lookup: [] }
+        if p.resolve(items[2])? is .Some(a) { out.alt = colorspace(mut p, res, a, depth + 1)?.kind }
+        if p.resolve(items[3])? is .Some(f) {
+            if n == 1 && p.num_of(f, "FunctionType", 0.0)? == 2.0 {
+                out.expo = p.num_of(f, "N", 1.0)?
+                if p.get(f, "C0")? is .Some(v) { out.c0 = p.nums(v)? }
+                if p.get(f, "C1")? is .Some(v) { out.c1 = p.nums(v)? }
+                out.has_fn = out.c1.len() > 0
+                if out.c0.len() != out.c1.len() { out.c0 = Vec.filled(out.c1.len(), 0.0) }
+            }
+        }
+        return out
+    }
+    if nm == "Lab" { return cs_simple(5) }
+    let k = cs_by_name(nm)
+    cs_simple(if k >= 0 { k.to_u8() } else { 0 })
+}
+
+fn at_or(d: [u8], i: u64) -> u32 {
+    if i < d.len() { d[i].to_u32() } else { 0 }
+}
+
+fn push_cmyk(mut out: Vec<u8>, c: u32, m: u32, y: u32, k: u32) {
+    out.push((255 - std.num.min(255u32, c + k)).to_u8())
+    out.push((255 - std.num.min(255u32, m + k)).to_u8())
+    out.push((255 - std.num.min(255u32, y + k)).to_u8())
+    out.push(255)
+}
+
+pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8]) -> Vec<u8> {
+    let n = cs.n
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let row = (w * n * bpc + 7) / 8
+    let comp: Vec<u32> = Vec.filled(n, 0)
+    let top: u32 = if bpc < 8 { (1u32 << bpc.to_u32()) - 1 } else { 255 }
+    for y in 0..h {
+        let base = y * row
+        for x in 0..w {
+            for c in 0..n {
+                let i = x * n + c
+                if bpc == 8 { comp[c] = at_or(d, base + i) }
+                else if bpc == 16 { comp[c] = at_or(d, base + i * 2) }
+                else {
+                    let bit = i * bpc
+                    let sh = (8 - bpc - (bit % 8)).to_u32()
+                    let raw = (at_or(d, base + bit / 8) >> sh) & top
+                    comp[c] = if cs.kind == 3 { raw } else { raw * 255 / top }
+                }
+            }
+            if cs.kind == 0 || cs.kind == 5 {
+                let g = (if invert { 255 - comp[0] } else { comp[0] }).to_u8()
+                out.push(g)
+                out.push(g)
+                out.push(g)
+                out.push(255)
+            } else if cs.kind == 1 {
+                out.push(comp[0].to_u8())
+                out.push(comp[1].to_u8())
+                out.push(comp[2].to_u8())
+                out.push(255)
+            } else if cs.kind == 2 {
+                push_cmyk(mut out, comp[0], comp[1], comp[2], comp[3])
+            } else if cs.kind == 3 {
+                let i = comp[0].to_u64()
+                let l = cs.lookup.view_of()
+                if cs.base == 1 {
+                    out.push(at_or(l, i * 3).to_u8())
+                    out.push(at_or(l, i * 3 + 1).to_u8())
+                    out.push(at_or(l, i * 3 + 2).to_u8())
+                    out.push(255)
+                } else if cs.base == 2 {
+                    push_cmyk(mut out, at_or(l, i * 4), at_or(l, i * 4 + 1), at_or(l, i * 4 + 2), at_or(l, i * 4 + 3))
+                } else {
+                    let g = at_or(l, i).to_u8()
+                    out.push(g)
+                    out.push(g)
+                    out.push(g)
+                    out.push(255)
+                }
+            } else {
+                let m: u32 = 0
+                for c in 0..n { if comp[c] > m { m = comp[c] } }
+                let g = (255 - m).to_u8()
+                out.push(g)
+                out.push(g)
+                out.push(g)
+                out.push(255)
+            }
+        }
+    }
+    out
+}
+
+pub fn mask_rgba(w: u64, h: u64, invert: bool, d: [u8], fill: gfx.Color) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let row = (w + 7) / 8
+    let r = (fill.r * 255.0 + 0.5).to_u8()
+    let g = (fill.g * 255.0 + 0.5).to_u8()
+    let b = (fill.b * 255.0 + 0.5).to_u8()
+    for y in 0..h {
+        for x in 0..w {
+            let bit = (at_or(d, y * row + x / 8) >> (7 - (x % 8)).to_u32()) & 1
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(if (bit == 0) != invert { 255 } else { 0 })
+        }
+    }
+    out
+}
+
+fn filter_names(mut p: Pdf, x: pdf.ObjId) -> Vec<str> fails { pdf.Error } {
+    let out: Vec<str> = []
+    let .Some(f) = p.get(x, "Filter")? else { return out }
+    if p.kind(f) is .Name(_) {
+        out.push(bare(p.text(f)))
+        return out
+    }
+    for it in p.items(f) {
+        if p.resolve(it)? is .Some(v) { out.push(bare(p.text(v))) }
+    }
+    out
+}
+
+fn inverted(mut p: Pdf, x: pdf.ObjId) -> bool fails { pdf.Error } {
+    let .Some(d) = p.get(x, "Decode")? else { return false }
+    let v = p.nums(d)?
+    v.len() >= 2 && v[0] > v[1]
+}
+
+fn flag_of(mut p: Pdf, dict: pdf.ObjId, key: str, or: bool) -> bool fails { pdf.Error } {
+    match p.get(dict, key)? {
+        .Some(v) => p.kind(v) is .Bool(true),
+        .None => or,
+    }
+}
+
+fn fax_data(mut p: Pdf, x: pdf.ObjId, w: u64, h: u64) -> Vec<u8> fails { pdf.Error } {
+    let parms = CcittParams { columns: w, rows: h }
+    if p.get(x, "DecodeParms")? is .Some(d0) {
+        let d = if p.kind(d0) is .Array { .. } {
+            let items = p.items(d0)
+            if items.len() == 0 { d0 } else { p.resolve(items[0])? ?? d0 }
+        } else { d0 }
+        parms.k = p.num_of(d, "K", 0.0)?.to_i64()
+        parms.columns = p.num_of(d, "Columns", 1728.0)?.to_u64()
+        parms.rows = p.num_of(d, "Rows", h.to_f64())?.to_u64()
+        parms.black_is_1 = flag_of(mut p, d, "BlackIs1", false)?
+        parms.byte_align = flag_of(mut p, d, "EncodedByteAlign", false)?
+        parms.end_of_line = flag_of(mut p, d, "EndOfLine", false)?
+        parms.end_of_block = flag_of(mut p, d, "EndOfBlock", true)?
+    }
+    ccitt_decode(p.raw_stream(x), parms)
+}
+
+fn jbig2_data(mut p: Pdf, x: pdf.ObjId, w: u64, h: u64) -> Vec<u8> fails { pdf.Error } {
+    let globals: Vec<u8> = []
+    if p.get(x, "DecodeParms")? is .Some(d) {
+        if p.get(d, "JBIG2Globals")? is .Some(g) { globals = p.stream(g)? }
+    }
+    jbig2_decode(p.raw_stream(x), globals, w, h)
+}
+
+fn decode_picture(bytes: [u8]) -> Option<Pix> {
+    let img = try { image.decode(bytes, image.Caps.default())? } catch { _ => return .None }
+    .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: img.pixels })
+}
+
+/// `d` with component `only` kept and the others' coefficients zeroed, so they decode to mid grey; `only` 3 keeps the
+/// fourth component, anything else keeps the first three.
+fn jpeg_isolate(d: [u8], only: u64) -> Vec<u8> {
+    let n = d.len()
+    let at: u64 = 2
+    let sof: u64 = 0
+    let tables: Vec<(u64, u64, u64)> = []
+    while at + 4 <= n && d[at] == 255 {
+        let m = d[at + 1]
+        let len = d[at + 2].to_u64() * 256 + d[at + 3].to_u64()
+        if m == 0xdb {
+            let q = at + 4
+            while q < at + 2 + len && q < n {
+                let size: u64 = if (d[q] >> 4) == 0 { 64 } else { 128 }
+                tables.push(((d[q] & 15).to_u64(), q + 1, size))
+                q += 1 + size
+            }
+        }
+        if m == 0xc0 || m == 0xc1 || m == 0xc2 {
+            sof = at
+            break
+        }
+        if m == 0xda { break }
+        at += 2 + len
+    }
+    if sof == 0 || sof + 22 > n || d[sof + 9] != 4 { return [] }
+    let kept: [bool; 4] = [false, false, false, false]
+    let dropped: [bool; 4] = [false, false, false, false]
+    for c in 0..4u64 {
+        let tq = (d[sof + 12 + c * 3] & 3).to_u64()
+        if (c == 3) == (only == 3) { kept[tq] = true } else { dropped[tq] = true }
+    }
+    let free: u64 = 4
+    for k in 0..4u64 { if !kept[k] && !dropped[k] && free == 4 { free = k } }
+    let shared = false
+    for k in 0..4u64 { if kept[k] && dropped[k] { shared = true } }
+    if shared && free == 4 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(n + 69)
+    for k in 0..sof { out.push(d[k]) }
+    for t in tables {
+        let (id, from, size) = t
+        if dropped[id] && !kept[id] {
+            for k in from..std.num.min(from + size, sof) { out[k] = 0 }
+        }
+    }
+    let base = sof
+    if shared {
+        out.push(255)
+        out.push(0xdb)
+        out.push(0)
+        out.push(67)
+        out.push(free.to_u8())
+        for _ in 0..64u64 { out.push(0) }
+        base = sof + 69
+    }
+    for k in sof..n { out.push(d[k]) }
+    if shared {
+        for c in 0..4u64 {
+            let tq = (d[sof + 12 + c * 3] & 3).to_u64()
+            if (c == 3) != (only == 3) && kept[tq] { out[base + 12 + c * 3] = free.to_u8() }
+        }
+    }
+    out
+}
+
+/// A four-component JPEG as PDF means it: the components are inks, not the inverted values `image` assumes. `image`
+/// only returns the product of each ink with black, so the planes are recovered by decoding twice with the other
+/// planes held at mid grey, which costs a bit of precision.
+fn cmyk_picture(d: [u8], invert: bool) -> Option<Pix> {
+    let a = jpeg_isolate(d, 0)
+    let b = jpeg_isolate(d, 3)
+    if a.len() == 0 || b.len() == 0 { return .None }
+    let .Some(cmy) = decode_picture(a) else { return .None }
+    let .Some(kk) = decode_picture(b) else { return .None }
+    if cmy.px.len() != kk.px.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(cmy.px.len())
+    let i: u64 = 0
+    while i + 3 < cmy.px.len() {
+        let k = std.num.min(255u32, kk.px[i].to_u32() * 2)
+        let c = std.num.min(255u32, cmy.px[i].to_u32() * 2)
+        let m = std.num.min(255u32, cmy.px[i + 1].to_u32() * 2)
+        let y = std.num.min(255u32, cmy.px[i + 2].to_u32() * 2)
+        if invert { push_cmyk(mut out, 255 - c, 255 - m, 255 - y, 255 - k) } else { push_cmyk(mut out, c, m, y, k) }
+        i += 4
+    }
+    .Some(Pix { w: cmy.w, h: cmy.h, px: out })
+}
+
+/// Sets alpha from channel `ch` of `m`, which may have another size.
+fn apply_alpha(mut pix: Pix, m: Pix, ch: u64) {
+    let w = pix.w.to_u64()
+    let h = pix.h.to_u64()
+    let mw = m.w.to_u64()
+    let mh = m.h.to_u64()
+    if mw == 0 || mh == 0 { return }
+    for y in 0..h {
+        let sy = y * mh / h
+        for x in 0..w {
+            let sx = x * mw / w
+            pix.px[(y * w + x) * 4 + 3] = m.px[(sy * mw + sx) * 4 + ch]
+        }
+    }
+}
+
+pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Color, depth: u64) -> Option<Pix> fails { pdf.Error } {
+    let w = p.num_of(x, "Width", 0.0)?.to_u64()
+    let h = p.num_of(x, "Height", 0.0)?.to_u64()
+    if w == 0 || h == 0 || w * h > 100_000_000 { return .None }
+    let fl = filter_names(mut p, x)?
+    let mask = match p.get(x, "ImageMask")? {
+        .Some(v) => p.kind(v) is .Bool(true),
+        .None => false,
+    }
+    let pix: Option<Pix> = .None
+    if fl.len() == 1 && (fl[0] == "DCTDecode" || fl[0] == "DCT") {
+        // image's CMYK conversion assumes Photoshop's inverted polarity, which PDF does not use.
+        let four = match p.get(x, "ColorSpace")? {
+            .Some(c) => colorspace(mut p, res, c, 0)?.kind == 2,
+            .None => false,
+        }
+        pix = if four { cmyk_picture(p.raw_stream(x), inverted(mut p, x)?) } else { decode_picture(p.raw_stream(x)) }
+    } else {
+        let fax = fl.len() == 1 && (fl[0] == "CCITTFaxDecode" || fl[0] == "CCF")
+        let jb = fl.len() == 1 && fl[0] == "JBIG2Decode"
+        if !fax && !jb {
+            for f in fl {
+                if !(f == "FlateDecode" || f == "Fl" || f == "ASCIIHexDecode" || f == "AHx") { return .None }
+            }
+        }
+        let data: Vec<u8> = if fax { fax_data(mut p, x, w, h)? } else if jb { jbig2_data(mut p, x, w, h)? } else { p.stream(x)? }
+        if data.len() == 0 { return .None }
+        let inv = inverted(mut p, x)?
+        if mask {
+            pix = .Some(Pix { w: w.to_i32(), h: h.to_i32(), px: mask_rgba(w, h, inv, data, fill) })
+        } else {
+            let bpc = p.num_of(x, "BitsPerComponent", 8.0)?.to_u64()
+            if !(bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16) { return .None }
+            let cs = match p.get(x, "ColorSpace")? {
+                .Some(c) => colorspace(mut p, res, c, 0)?,
+                .None => cs_simple(0),
+            }
+            pix = .Some(Pix { w: w.to_i32(), h: h.to_i32(), px: samples_rgba(cs, w, h, bpc, inv, data) })
+        }
+    }
+    let .Some(out) = pix else { return .None }
+    if depth == 0 && !mask {
+        if p.get(x, "SMask")? is .Some(s) {
+            if load_image(mut p, res, s, fill, 1)? is .Some(m) { apply_alpha(mut out, m, 0) }
+        } else if p.get(x, "Mask")? is .Some(s) {
+            if p.kind(s) is .Stream { .. } {
+                if load_image(mut p, res, s, fill, 1)? is .Some(m) { apply_alpha(mut out, m, 3) }
+            }
+        }
+    }
+    .Some(out)
+}

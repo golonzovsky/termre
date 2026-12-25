@@ -1,0 +1,231 @@
+namespace re
+
+priv enum JbResult { Dict(JbDict), Patterns(Vec<u32>), Table(JbHuff), Picture(JbBitmap) }
+
+priv struct JbSegment { number: u64, result: JbResult }
+
+priv struct JbDecoder {
+    page: JbBitmap
+    started: bool
+    drawn: bool
+    done: bool
+    broken: bool
+    fallback: u64
+    budget: u64
+    glyphs: Vec<JbBitmap>
+    segments: Vec<JbSegment>
+}
+
+/// Rows of ceil(w/8) bytes, most significant bit first, in PDF sample polarity: a 0 bit is black, a 1 bit is white (JBIG2's own 1 = black is inverted on output). Empty Vec on failure.
+pub fn jbig2_decode(d: [u8], globals: [u8], w: u64, h: u64) -> Vec<u8> {
+    if w == 0 || h == 0 || w > JB_MAX_PIXELS || h > JB_MAX_PIXELS || w * h > JB_MAX_PIXELS { return [] }
+    let s = JbDecoder { page: jb_blank(), started: false, drawn: false, done: false, broken: false, fallback: h, budget: std.num.min(JB_BUDGET, JB_BUDGET / 4 + w * h * 8), glyphs: [], segments: [] }
+    jb_stream(mut s, globals)
+    s.done = false
+    jb_stream(mut s, d)
+    if !s.started || s.broken && !s.drawn { return [] }
+    let row = (w + 7) / 8
+    let out: Vec<u8> = Vec.filled(row * h, 0xFF)
+    let b = s.page
+    let wide = std.num.min(row, (b.w + 7) / 8)
+    let edge = if b.w % 8 != 0 && wide * 8 > b.w { 0xFFu32 >> (b.w % 8).to_u32() } else { 0 }
+    for y in 0..std.num.min(h, b.h) {
+        let from = y * b.stride
+        let to = y * row
+        for i in 0..wide { out[to + i] = (~(b.px[from + i / 4] >> (24 - (i % 4) * 8).to_u32())).to_u8() }
+        if edge != 0 { out[to + wide - 1] = out[to + wide - 1] | edge.to_u8() }
+    }
+    out
+}
+
+priv fn jb_stream(mut s: JbDecoder, d: [u8]) {
+    let p: u64 = 0
+    while p < d.len() && !s.done {
+        let ok = try {
+            jb_segment(mut s, d, mut p)?
+            true
+        } catch { JbError {} => false }
+        if !ok {
+            s.broken = true
+            return
+        }
+    }
+}
+
+/// Fails only when the next segment cannot be found; damage inside a segment skips it.
+priv fn jb_segment(mut s: JbDecoder, d: [u8], mut p: u64) fails { JbError } {
+    let bit = p * 8
+    let number = jb_bits(d, mut bit, 32)?
+    let flags = jb_bits(d, mut bit, 8)?
+    let count = jb_bits(d, mut bit, 3)?
+    if count == 7 {
+        count = jb_bits(d, mut bit, 29)?
+        bit += (count + 8) / 8 * 8
+    } else {
+        bit += 5
+    }
+    let width: u64 = if number <= 256 { 8 } else if number <= 65536 { 16 } else { 32 }
+    if bit + count * width > d.len() * 8 { fail JbError {} }
+    let refs: Vec<u64> = []
+    for _ in 0..count { refs.push(jb_bits(d, mut bit, width)?) }
+    bit += if flags & 0x40 != 0 { 32 } else { 8 }
+    let size = jb_bits(d, mut bit, 32)?
+    let at = bit / 8
+    let kind = flags & 63
+    let rows: Option<u64> = .None
+    if size == 0xFFFF_FFFF {
+        if kind == 38 && jb_find_end(d, at) is .Some(end) {
+            size = end - at
+            let q = end * 8
+            rows = .Some(jb_bits(d, mut q, 32)?)
+            p = end + 4
+        } else {
+            size = d.len() - at
+            p = d.len()
+        }
+    } else {
+        size = std.num.min(size, d.len() - at)
+        p = at + size
+    }
+    let ok = try {
+        jb_dispatch(mut s, number, kind, refs, d[at..at + size], rows)?
+        true
+    } catch { JbError {} => false }
+    if !ok { s.broken = true }
+}
+
+/// The end of an immediate generic region of unknown length (7.2.7); its row count follows.
+priv fn jb_find_end(d: [u8], at: u64) -> Option<u64> {
+    if at + 18 > d.len() { return .None }
+    let flags = d[at + 17]
+    let mark: (u8, u8) = if flags & 1 != 0 { (0, 0) } else { (0xFF, 0xAC) }
+    let i = at + 18
+    if flags & 1 == 0 { i += JB_TEMPLATES[(flags >> 1 & 3).to_u64()].count * 2 }
+    while i + 6 <= d.len() {
+        if d[i] == mark.0 && d[i + 1] == mark.1 { return .Some(i + 2) }
+        i += 1
+    }
+    .None
+}
+
+priv fn jb_find(s: JbDecoder, number: u64) -> Option<u64> {
+    let i = s.segments.len()
+    while i > 0 {
+        i -= 1
+        if s.segments[i].number == number { return .Some(i) }
+    }
+    .None
+}
+
+priv fn jb_dispatch(mut s: JbDecoder, number: u64, kind: u64, refs: [u64], d: [u8], rows: Option<u64>) fails { JbError } {
+    if kind == 48 {
+        if s.started { return }
+        let p: u64 = 0
+        let w = jb_bits(d, mut p, 32)?
+        let h = jb_bits(d, mut p, 32)?
+        p += 64
+        let flags = jb_bits(d, mut p, 8)?
+        let room = JB_MAX_PIXELS + 256
+        s.page = jb_bitmap(w, if h == 0xFFFF_FFFF { s.fallback } else { h }, mut room)?
+        if flags & 4 != 0 { jb_fill(mut s.page, true) }
+        s.started = true
+        return
+    }
+    if kind == 49 || kind == 51 {
+        s.done = true
+        return
+    }
+    if kind == 53 {
+        s.segments.push(JbSegment { number, result: .Table(jb_custom_huff(d)?) })
+        return
+    }
+    if kind == 16 {
+        let pats = jb_patterns(d, mut s.glyphs, mut s.budget)?
+        s.segments.push(JbSegment { number, result: .Patterns(move pats) })
+        return
+    }
+    let syms: Vec<u32> = []
+    let tables = JbTables { all: [], next: 0 }
+    let kept: Option<u64> = .None
+    let pats: Option<u64> = .None
+    let picture: Option<u64> = .None
+    jb_charge(mut s.budget, refs.len() * (s.segments.len() + 1))?
+    for r in refs {
+        let .Some(i) = jb_find(s, r) else { continue }
+        match s.segments[i].result {
+            .Dict(x) => {
+                jb_charge(mut s.budget, x.ids.len() * 32)?
+                for id in x.ids { syms.push(id) }
+                kept = .Some(i)
+            },
+            .Table(x) => tables.all.push(x.clone()),
+            .Patterns(_) => pats = .Some(i),
+            .Picture(_) => if picture is .None { picture = .Some(i) },
+        }
+    }
+    if kind == 0 {
+        let last: Option<view JbDict> = Option.None
+        if kept is .Some(i) { if s.segments[i].result is .Dict(x) { last = Option.Some(x) } }
+        let made = jb_symbols(d, syms, mut tables, last, mut s.glyphs, mut s.budget)?
+        s.segments.push(JbSegment { number, result: .Dict(move made) })
+        return
+    }
+    let text = kind == 4 || kind == 6 || kind == 7
+    let halftone = kind == 20 || kind == 22 || kind == 23
+    let generic = kind == 36 || kind == 38 || kind == 39
+    let refinement = kind == 40 || kind == 42 || kind == 43
+    if !text && !halftone && !generic && !refinement { return }
+    let p: u64 = 0
+    let w = jb_bits(d, mut p, 32)?
+    let h = jb_bits(d, mut p, 32)?
+    let x = jb_bits(d, mut p, 32)?.to_u32().to_i32().to_i64()
+    let y = jb_bits(d, mut p, 32)?.to_u32().to_i32().to_i64()
+    let op = (jb_bits(d, mut p, 8)? & 7).to_u32()
+    if rows is .Some(n) { h = std.num.min(h, n) }
+    let hold = kind == 4 || kind == 20 || kind == 36 || kind == 40
+    if !hold && !s.started { fail JbError {} }
+    if generic && !hold && y >= 0 { h = std.num.min(h, s.page.h - std.num.min(y.to_u64(), s.page.h)) }
+    let out = jb_bitmap(w, h, mut s.budget)?
+    let body = d[17..d.len()]
+    if text {
+        jb_text_region(body, syms, mut tables, s.glyphs, mut out, mut s.budget)?
+    } else if halftone {
+        let .Some(i) = pats else { fail JbError {} }
+        if s.segments[i].result is .Patterns(ids) { jb_halftone(body, ids, s.glyphs, mut out, mut s.budget)? }
+    } else if generic {
+        let flags = jb_bits(d, mut p, 8)?
+        let template = flags >> 1 & 3
+        if flags & 1 != 0 {
+            jb_mmr(body, 1, mut out)
+        } else {
+            if template == 0 && flags & 0x10 != 0 { fail JbError {} }
+            let n = JB_TEMPLATES[template].count
+            let at = jb_at_pixels(body, 1, n)?
+            let m = jb_mq_new(body, 1 + n * 2)
+            let cx: Vec<u8> = Vec.filled(65536, 0)
+            jb_generic(mut m, body, mut cx, mut out, template, at, flags & 8 != 0, .None)?
+        }
+    } else {
+        let flags = jb_bits(d, mut p, 8)?
+        let small = flags & 1 != 0
+        let at: [i64; 8] = [0; 8]
+        if !small { at = jb_at_pixels(body, 1, 2)? }
+        let m = jb_mq_new(body, if small { 1 } else { 5 })
+        let cx: Vec<u8> = Vec.filled(8192, 0)
+        let base = jb_blank()
+        if picture is .None {
+            if !s.started { fail JbError {} }
+            base = jb_bitmap(w, h, mut s.budget)?
+            jb_compose(mut base, s.page, 0 - x, 0 - y, 4)
+        }
+        let from = if picture is .Some(i) { if s.segments[i].result is .Picture(b) { b } else { base } } else { base }
+        jb_refine(mut m, body, mut cx, mut out, from, 0, 0, small, at, flags & 2 != 0)?
+    }
+    if hold {
+        s.segments.push(JbSegment { number, result: .Picture(move out) })
+    } else {
+        jb_charge(mut s.budget, out.stride * out.h)?
+        jb_compose(mut s.page, out, x, y, op)
+        s.drawn = true
+    }
+}

@@ -1,0 +1,366 @@
+namespace re
+
+pub struct Loaded {
+    face: ot.Face
+    at: ot.Instance
+}
+
+pub struct Font {
+    loaded: Option<Loaded>
+    composite: bool
+    units: f32
+    gids: Vec<u32>
+    widths: Vec<f64>
+    cid_w: Map<u32, f64>
+    dw: f64
+    cid_gid: Vec<u32>
+    type3: bool
+    procs: Vec<Option<pdf.ObjId>>
+    matrix: [f64; 6]
+    res: Option<pdf.ObjId>
+    t1: Option<Type1>
+}
+
+fn Font.empty() -> Font {
+    Font { loaded: .None, composite: false, units: 1000.0, gids: [], widths: [], cid_w: Map.new(), dw: 1.0, cid_gid: [], type3: false, procs: [], matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0], res: .None, t1: .None }
+}
+
+/// The glyph and the advance in text space for a character code.
+pub fn Font.lookup(f: Font, code: u32) -> (u32, f64) {
+    if f.composite {
+        let w = f.cid_w.lookup(code) ?? f.dw
+        let g = if f.cid_gid.len() == 0 { code } else if code.to_u64() < f.cid_gid.len() { f.cid_gid[code.to_u64()] } else { 0 }
+        return (g, w)
+    }
+    let c = (code & 255).to_u64()
+    (if c < f.gids.len() { f.gids[c] } else { 0 }, if c < f.widths.len() { f.widths[c] } else { 0.0 })
+}
+
+fn open_face(move bytes: Vec<u8>) -> Option<Loaded> {
+    let .Some(face) = ot.Face.from_bytes(move bytes, 0) else { return .None }
+    let at = face.default_instance()
+    .Some(Loaded { face, at })
+}
+
+fn font_file(mut p: Pdf, fd: pdf.ObjId, key: str) -> Vec<u8> fails { pdf.Error } {
+    match p.get(fd, key)? {
+        .Some(s) => p.stream(s)?,
+        .None => [],
+    }
+}
+
+fn load_composite(mut p: Pdf, f: pdf.ObjId, mut out: Font) fails { pdf.Error } {
+    out.composite = true
+    let .Some(ds) = p.get(f, "DescendantFonts")? else { return }
+    let all = p.items(ds)
+    if all.len() == 0 { return }
+    let .Some(d0) = p.resolve(all[0])? else { return }
+    out.dw = p.num_of(d0, "DW", 1000.0)? / 1000.0
+    if p.get(d0, "W")? is .Some(w) {
+        let items = p.items(w)
+        let i: u64 = 0
+        while i + 1 < items.len() {
+            let .Some(a) = p.resolve(items[i])? else { break }
+            let .Some(b) = p.resolve(items[i + 1])? else { break }
+            let first = p.num(a).to_u32()
+            if p.kind(b) is .Array { .. } {
+                let ws = p.nums(b)?
+                for k in 0..ws.len() { out.cid_w.insert(first + k.to_u32(), ws[k] / 1000.0) }
+                i += 2
+            } else {
+                if i + 2 >= items.len() { break }
+                let .Some(c) = p.resolve(items[i + 2])? else { break }
+                let last = p.num(b).to_u32()
+                let w1 = p.num(c) / 1000.0
+                let k = first
+                while k <= last && k - first < 65536 {
+                    out.cid_w.insert(k, w1)
+                    k += 1
+                }
+                i += 3
+            }
+        }
+    }
+    if p.get(d0, "CIDToGIDMap")? is .Some(m) {
+        if p.kind(m) is .Stream { .. } {
+            let b = p.stream(m)?
+            let k: u64 = 0
+            while k + 1 < b.len() {
+                out.cid_gid.push(b[k].to_u32() * 256 + b[k + 1].to_u32())
+                k += 2
+            }
+        }
+    }
+    let .Some(fd) = p.get(d0, "FontDescriptor")? else { return }
+    let tt = font_file(mut p, fd, "FontFile2")?
+    if tt.len() > 0 {
+        out.loaded = open_face(move tt)
+    } else {
+        let c = font_file(mut p, fd, "FontFile3")?
+        if c.len() > 0 {
+            let wrapped = is_sfnt(c)
+            let info = if wrapped { CffInfo { ok: false, glyphs: 0, cid: false, names: [], cids: [], builtin: [] } } else { cff_info(c) }
+            if wrapped {
+                out.loaded = open_face(move c)
+                if out.loaded is .Some(l) {
+                    if l.face.has_table(CFF_TAG) { info = cff_info(l.face.table(CFF_TAG)) }
+                }
+            } else if info.ok {
+                out.units = cff_units(c)
+                out.loaded = open_face(cff_as_otf(c, info.glyphs))
+            }
+            if info.ok && info.cid && out.cid_gid.len() == 0 {
+                let top: u64 = 0
+                for x in info.cids { if x.to_u64() > top { top = x.to_u64() } }
+                out.cid_gid = Vec.filled(top + 1, 0)
+                for g in 0..info.cids.len() { out.cid_gid[info.cids[g].to_u64()] = g.to_u32() }
+            }
+        }
+    }
+    if out.loaded is .Some(l) { if out.units == 1000.0 { out.units = l.face.units_per_em.to_f32() } }
+}
+
+fn load_simple(mut p: Pdf, f: pdf.ObjId, mut out: Font) needs { std.sys.Fs } fails { pdf.Error } {
+    out.gids = Vec.filled(256, 0)
+    out.widths = Vec.filled(256, 0.0)
+    let first = p.num_of(f, "FirstChar", 0.0)?.to_u64()
+    let has_widths = false
+    if p.get(f, "Widths")? is .Some(w) {
+        let ws = p.nums(w)?
+        has_widths = ws.len() > 0
+        for k in 0..ws.len() { if first + k < 256 { out.widths[first + k] = ws[k] / 1000.0 } }
+    }
+    let base: i32 = -1
+    let diffs: Vec<pdf.ObjId> = []
+    if p.get(f, "Encoding")? is .Some(e) {
+        let bn = if p.kind(e) is .Name(_) { p.text(e) } else { p.name_of(e, "BaseEncoding")? }
+        if bn.contains("WinAnsi") { base = 1 } else if bn.contains("MacRoman") { base = 2 } else if bn.contains("Standard") { base = 0 }
+        if p.get(e, "Differences")? is .Some(d) { diffs = p.items(d) }
+    }
+    let names: Vec<str> = if base >= 0 { encoding_names(base.to_u8()) } else { [] }
+    let fd: Option<pdf.ObjId> = p.get(f, "FontDescriptor")?
+    let c: Vec<u8> = []
+    if fd is .Some(d) { c = font_file(mut p, d, "FontFile3")? }
+    if c.len() > 4 && !is_sfnt(c) {
+        let info = cff_info(c)
+        if !info.ok { return }
+        map_cff(mut p, mut out, info, names, diffs)?
+        out.units = cff_units(c)
+        out.loaded = open_face(cff_as_otf(c, info.glyphs))
+        return
+    }
+    let tt: Vec<u8> = move c
+    if tt.len() == 0 {
+        if fd is .Some(d) { tt = font_file(mut p, d, "FontFile2")? }
+    }
+    let embedded = tt.len() > 0
+    if !embedded {
+        if fd is .Some(d) {
+            if p.get(d, "FontFile")? is .Some(ff) {
+                let t = type1_open(p.stream(ff)?, p.num_of(ff, "Length1", 0.0)?.to_u64(), p.num_of(ff, "Length2", 0.0)?.to_u64())
+                if !t.ok { return }
+                let en: Vec<str> = if names.len() == 256 { names } else { t.builtin.clone() }
+                if en.len() == 256 {
+                    for k in 0..256u64 { out.gids[k] = (t.index_of(en[k]) + 1).to_u32() }
+                }
+                let code: u64 = 0
+                for it in diffs {
+                    let .Some(v) = p.resolve(it)? else { continue }
+                    if p.kind(v) is .Name(_) {
+                        if code < 256 { out.gids[code] = (t.index_of(bare(p.text(v))) + 1).to_u32() }
+                        code += 1
+                    } else { code = p.num(v).to_u64() }
+                }
+                out.t1 = .Some(move t)
+                return
+            }
+        }
+        tt = fallback_font(p.name_of(f, "BaseFont")?)
+    }
+    if tt.len() == 0 { return }
+    out.loaded = open_face(move tt)
+    let .Some(l) = out.loaded else { return }
+    out.units = l.face.units_per_em.to_f32()
+    if l.face.has_table(CFF_TAG) {
+        let info = cff_info(l.face.table(CFF_TAG))
+        if info.ok && !info.cid { map_cff(mut p, mut out, info, names, diffs)? }
+    }
+    let en: Vec<str> = if names.len() == 256 { names } else { encoding_names(0) }
+    let code: u64 = 0
+    for it in diffs {
+        let .Some(v) = p.resolve(it)? else { continue }
+        if p.kind(v) is .Name(_) {
+            if code < 256 { en[code] = bare(p.text(v)) }
+            code += 1
+        } else { code = p.num(v).to_u64() }
+    }
+    for k in 0..256u64 {
+        if out.gids[k] != 0 { continue }
+        let u = glyph_unicode(en[k])
+        let g = if u != 0 { l.face.glyph(u) } else { 0 }
+        if embedded {
+            if g == 0 { g = l.face.glyph(0xF000 + k.to_u32()) }
+            if g == 0 { g = l.face.glyph(k.to_u32()) }
+        }
+        out.gids[k] = g
+        if !has_widths && g != 0 { out.widths[k] = (l.face.advance(l.at, g) / out.units).to_f64() }
+    }
+}
+
+const CFF_TAG: u32 = 0x43464620
+
+fn cff_word(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..size { v = v * 256 + (if at + k < d.len() { d[at + k].to_u64() } else { 0 }) }
+    v
+}
+
+/// The end of the CFF INDEX at `at`, and where its first item starts and ends.
+fn cff_first_item(d: [u8], at: u64) -> (u64, u64, u64) {
+    let count = cff_word(d, at, 2)
+    if count == 0 { return (at + 2, 0, 0) }
+    let size = cff_word(d, at + 2, 1)
+    if size == 0 || size > 4 { return (d.len(), 0, 0) }
+    let data = at + 3 + (count + 1) * size - 1
+    let end = data + cff_word(d, at + 3 + count * size, size)
+    (end, data + cff_word(d, at + 3, size), data + cff_word(d, at + 3 + size, size))
+}
+
+/// Glyph units per em of a bare CFF font, from its FontMatrix; 1000 when it has none.
+fn cff_units(d: [u8]) -> f32 {
+    if d.len() < 4 { return 1000.0 }
+    let (names_end, _, _) = cff_first_item(d, d[2].to_u64())
+    let (_, from, to) = cff_first_item(d, names_end)
+    let at = from
+    let first: f64 = 0.0
+    let seen = false
+    while at < to && at < d.len() {
+        let b = d[at]
+        if b == 30 {
+            let text = std.bytes.Bytes.new()
+            at += 1
+            let done = false
+            while !done && at < d.len() {
+                for half in 0..2u64 {
+                    let nib = if half == 0 { d[at] >> 4 } else { d[at] & 15 }
+                    if nib < 10 { text.push_byte(48 + nib) }
+                    else if nib == 10 { text.push_byte(46) }
+                    else if nib == 11 { text.push_byte(69) }
+                    else if nib == 12 {
+                        text.push_byte(69)
+                        text.push_byte(45)
+                    } else if nib == 14 { text.push_byte(45) }
+                    else if nib == 15 { done = true }
+                }
+                at += 1
+            }
+            if !seen {
+                first = std.num.parse_f64(text.to_str() ?? "") ?? 0.0
+                seen = true
+            }
+        } else if b == 28 { at += 3 }
+        else if b == 29 { at += 5 }
+        else if b >= 32 && b <= 246 { at += 1 }
+        else if b >= 247 && b <= 254 { at += 2 }
+        else if b == 12 {
+            if at + 1 < d.len() && d[at + 1] == 7 && seen && first > 0.0 { return (1.0 / first).to_f32() }
+            seen = false
+            at += 2
+        } else {
+            seen = false
+            at += 1
+        }
+    }
+    1000.0
+}
+
+fn is_sfnt(d: [u8]) -> bool {
+    if d.len() < 4 { return false }
+    let m = d[0].to_u32() << 24 | d[1].to_u32() << 16 | d[2].to_u32() << 8 | d[3].to_u32()
+    m == 0x00010000 || m == 0x4f54544f || m == 0x74727565 || m == 0x74746366
+}
+
+fn map_cff(mut p: Pdf, mut out: Font, info: CffInfo, names: [str], diffs: [pdf.ObjId]) fails { pdf.Error } {
+    if names.len() == 256 {
+        for k in 0..256u64 { out.gids[k] = info.gid_of_name(names[k]) }
+    } else if info.builtin.len() == 256 {
+        for k in 0..256u64 { out.gids[k] = info.builtin[k] }
+    }
+    let code: u64 = 0
+    for it in diffs {
+        let .Some(v) = p.resolve(it)? else { continue }
+        if p.kind(v) is .Name(_) {
+            if code < 256 { out.gids[code] = info.gid_of_name(bare(p.text(v))) }
+            code += 1
+        } else { code = p.num(v).to_u64() }
+    }
+}
+
+/// A system font standing in for one the file does not carry.
+fn fallback_font(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let bold = name.contains("Bold")
+    let slant = name.contains("Italic") || name.contains("Oblique")
+    let style = if bold && slant { " Bold Italic" } else if bold { " Bold" } else if slant { " Italic" } else { "" }
+    let lib = if bold && slant { "-BoldItalic" } else if bold { "-Bold" } else if slant { "-Italic" } else { "-Regular" }
+    let mac = "/System/Library/Fonts/Supplemental/"
+    let linux = "/usr/share/fonts/truetype/liberation/Liberation"
+    let paths: Vec<str> = if name.contains("Symbol") { ["/System/Library/Fonts/Symbol.ttf"] }
+        else if name.contains("Dingbats") { ["/System/Library/Fonts/ZapfDingbats.ttf"] }
+        else if name.contains("Courier") || name.contains("Mono") { ["${mac}Courier New$style.ttf", "${linux}Mono$lib.ttf"] }
+        else if name.contains("Times") || name.contains("Serif") { ["${mac}Times New Roman$style.ttf", "${linux}Serif$lib.ttf"] }
+        else { ["${mac}Arial$style.ttf", "${linux}Sans$lib.ttf"] }
+    for path in paths {
+        let b: Vec<u8> = std.sys.Fs.read(path) catch { _ => [] }
+        if b.len() > 0 { return b }
+    }
+    []
+}
+
+fn load_type3(mut p: Pdf, f: pdf.ObjId, mut out: Font) fails { pdf.Error } {
+    out.type3 = true
+    out.gids = Vec.filled(256, 0)
+    out.widths = Vec.filled(256, 0.0)
+    out.procs = Vec.filled(256, Option.None)
+    out.res = p.get(f, "Resources")?
+    if p.get(f, "FontMatrix")? is .Some(m) {
+        let v = p.nums(m)?
+        if v.len() == 6 { out.matrix = [v[0], v[1], v[2], v[3], v[4], v[5]] }
+    }
+    let first = p.num_of(f, "FirstChar", 0.0)?.to_u64()
+    if p.get(f, "Widths")? is .Some(w) {
+        let ws = p.nums(w)?
+        for k in 0..ws.len() { if first + k < 256 { out.widths[first + k] = ws[k] * out.matrix[0] } }
+    }
+    let .Some(procs) = p.get(f, "CharProcs")? else { return }
+    let .Some(e) = p.get(f, "Encoding")? else { return }
+    let .Some(d) = p.get(e, "Differences")? else { return }
+    let code: u64 = 0
+    for it in p.items(d) {
+        let .Some(v) = p.resolve(it)? else { continue }
+        if p.kind(v) is .Name(_) {
+            if code < 256 {
+                out.procs[code] = p.get(procs, bare(p.text(v)))?
+                out.gids[code] = 1
+            }
+            code += 1
+        } else { code = p.num(v).to_u64() }
+    }
+}
+
+pub fn bare(move s: str) -> str {
+    if s.starts_with("/") { return s.replace("/", "") }
+    s
+}
+
+pub fn load_font(mut p: Pdf, f: pdf.ObjId) -> Font needs { std.sys.Fs } fails { pdf.Error } {
+    let out = Font.empty()
+    let sub = p.name_of(f, "Subtype")?
+    if sub.contains("Type0") {
+        load_composite(mut p, f, mut out)?
+    } else if sub.contains("Type3") {
+        load_type3(mut p, f, mut out)?
+    } else {
+        load_simple(mut p, f, mut out)?
+    }
+    out
+}

@@ -1,0 +1,88 @@
+namespace re
+
+priv fn t_picture() -> Vec<u8> { [0u8, 0, 0, 30, 3, 16, 14, 7, 16, 254, 0, 16, 255, 255, 240, 0, 32, 0] }
+
+test "ccitt group 4" {
+    let d: Vec<u8> = [152u8, 103, 245, 117, 201, 168, 199, 140, 157, 64, 4, 0, 64]
+    assert ccitt_decode(d, CcittParams { k: -1, columns: 20, black_is_1: true }) == t_picture()
+}
+
+test "ccitt group 4 without an end marker stops at rows" {
+    let d: Vec<u8> = [152u8, 103, 245, 117, 201, 168, 199, 140, 157, 64, 153, 153]
+    assert ccitt_decode(d, CcittParams { k: -1, rows: 6, end_of_block: false, columns: 20, black_is_1: true }) == t_picture()
+}
+
+test "ccitt group 4 byte aligned" {
+    let d: Vec<u8> = [128u8, 48, 207, 234, 117, 192, 38, 163, 28, 140, 39, 80, 0, 16, 1]
+    assert ccitt_decode(d, CcittParams { k: -1, byte_align: true, columns: 20, black_is_1: true }) == t_picture()
+}
+
+test "ccitt group 3 one-dimensional" {
+    let d: Vec<u8> = [17u8, 15, 248, 87, 117, 8, 212, 100, 35, 80, 208, 117, 64, 1, 0, 16, 1, 0, 16, 1, 0, 16]
+    assert ccitt_decode(d, CcittParams { columns: 20, black_is_1: true }) == t_picture()
+}
+
+test "ccitt group 3 one-dimensional with fill and end-of-line codes" {
+    let d: Vec<u8> = [0u8, 0, 136, 0, 0, 195, 254, 16, 0, 6, 238, 161, 0, 0, 77, 70, 66, 0, 0, 154, 134, 128, 0, 9, 213, 0, 4, 0, 64, 4, 0, 64, 4, 0, 64]
+    assert ccitt_decode(d, CcittParams { end_of_line: true, columns: 20, black_is_1: true }) == t_picture()
+}
+
+test "ccitt group 3 one-dimensional byte aligned" {
+    let d: Vec<u8> = [16u8, 135, 252, 32, 187, 168, 64, 53, 25, 8, 53, 13, 0, 58, 160]
+    assert ccitt_decode(d, CcittParams { rows: 6, byte_align: true, end_of_block: false, columns: 20, black_is_1: true }) == t_picture()
+}
+
+test "ccitt group 3 mixed" {
+    let d: Vec<u8> = [0u8, 24, 128, 1, 24, 103, 245, 0, 19, 174, 0, 34, 106, 49, 192, 6, 106, 26, 0, 4, 78, 160, 3, 0, 24, 0, 192, 6, 0, 48, 1, 128]
+    assert ccitt_decode(d, CcittParams { k: 4, end_of_line: true, columns: 20, black_is_1: true }) == t_picture()
+}
+
+test "ccitt group 3 mixed without end-of-line codes" {
+    let d: Vec<u8> = [136u8, 24, 103, 245, 221, 212, 33, 53, 24, 243, 80, 208, 39, 80]
+    assert ccitt_decode(d, CcittParams { k: 2, rows: 6, end_of_block: false, columns: 20, black_is_1: true }) == t_picture()
+}
+
+test "ccitt long runs" {
+    let d: Vec<u8> = [152u8, 15, 128, 248, 30, 27, 204, 0, 64, 4, 0, 64, 4, 0, 64, 4]
+    let want: Vec<u8> = Vec.filled(650, 255)
+    want[0] = 0
+    want[649] = 0
+    assert ccitt_decode(d, CcittParams { columns: 5200, black_is_1: true }) == want
+    for b in mut want { b = 255 ^ b }
+    assert ccitt_decode(d, CcittParams { columns: 5200 }) == want
+}
+
+test "ccitt a cut stream keeps its good rows and pads with white" {
+    let d: Vec<u8> = [152u8, 103, 245, 117, 201, 168, 199, 140, 157, 64, 4, 0, 64]
+    let whole = t_picture()
+    for n in 0..=d.len() {
+        let got = ccitt_decode(d[0..n], CcittParams { k: -1, rows: 6, columns: 20, black_is_1: true })
+        assert got.len() == 18
+        if n >= 5 { assert got[0..6] == whole[0..6] }
+    }
+    assert ccitt_decode([], CcittParams { rows: 2, columns: 9 }) == [255u8, 255, 255, 255]
+}
+
+test "ccitt garbage never traps" (seed: u64) {
+    let x: u64 = seed * 7919 + 1
+    for round in 0u64..400 {
+        let d: Vec<u8> = []
+        for _ in 0..round % 90 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            d.push((x >> 16 & if round % 3 == 0 { 17 } else { 255 }).to_u8())
+        }
+        let columns = [1u64, 7, 8, 33, 1728, 5000][round % 6]
+        let rows = round % 4
+        let p = CcittParams { k: (round % 3).to_i64() - 1, columns, rows, byte_align: round % 5 == 0, end_of_line: round % 7 == 0, end_of_block: round % 2 == 0 }
+        let n = ccitt_decode(d, p).len()
+        assert n % ((columns + 7) / 8) == 0 && n >= rows * ((columns + 7) / 8)
+    }
+}
+
+test "ccitt absurd sizes are bounded" {
+    let d: Vec<u8> = Vec.filled(64, 255)
+    assert ccitt_decode(d, CcittParams { k: -1, columns: 0, rows: 5 }).len() == 0
+    assert ccitt_decode(d, CcittParams { k: -1, columns: std.u64.MAX, rows: std.u64.MAX }).len() == 0
+    assert ccitt_decode(d, CcittParams { k: -1, columns: 8, rows: std.u64.MAX }).len() == FAX_MAX_OUT
+    assert ccitt_decode(d, CcittParams { k: std.i64.MIN, columns: 200000000 }).len() <= FAX_MAX_OUT
+}

@@ -1,0 +1,230 @@
+namespace re
+
+pub struct Pdf {
+    data: Vec<u8>
+    doc: pdf.Doc
+    pages: Vec<pdf.PageInfo>
+}
+
+pub struct Page {
+    obj: pdf.ObjId
+    res: Option<pdf.ObjId>
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    rotate: i64
+}
+
+pub fn Pdf.open(move data: Vec<u8>) -> Pdf fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    Pdf { data, doc, pages }
+}
+
+pub fn Pdf.kind(p: Pdf, id: pdf.ObjId) -> pdf.Obj {
+    pdf.arena_get(p.doc.arena, id)
+}
+
+pub fn Pdf.resolve(mut p: Pdf, id: pdf.ObjId) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let r = pdf.resolve_obj(p.data, mut p.doc, id)?
+    if pdf.arena_get(p.doc.arena, r) is .Null { return .None }
+    .Some(r)
+}
+
+pub fn Pdf.raw(p: Pdf, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    let d = match pdf.arena_get(p.doc.arena, dict) {
+        .Stream { dict: inner, .. } => inner,
+        _ => dict,
+    }
+    pdf.dict_get(p.data, p.doc.arena, p.doc.objstm_pool.view_of(), d, key)
+}
+
+pub fn Pdf.get(mut p: Pdf, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(v) = p.raw(dict, key) else { return .None }
+    p.resolve(v)?
+}
+
+/// The object number behind `dict[key]` when it is a reference, else 0.
+pub fn Pdf.ref_num(p: Pdf, dict: pdf.ObjId, key: str) -> u32 {
+    let .Some(v) = p.raw(dict, key) else { return 0 }
+    match pdf.arena_get(p.doc.arena, v) {
+        .Ref { num, .. } => num,
+        _ => 0,
+    }
+}
+
+pub fn Pdf.text(p: Pdf, id: pdf.ObjId) -> str {
+    match pdf.arena_get(p.doc.arena, id) {
+        .Name(s) => pdf.span_to_str_lossy(p.data, p.doc.arena.pool(), p.doc.objstm_pool.view_of(), s),
+        .Str(s) => pdf.span_to_str_lossy(p.data, p.doc.arena.pool(), p.doc.objstm_pool.view_of(), s),
+        .Real(s) => pdf.span_to_str_lossy(p.data, p.doc.arena.pool(), p.doc.objstm_pool.view_of(), s),
+        _ => "",
+    }
+}
+
+pub fn Pdf.num(p: Pdf, id: pdf.ObjId) -> f64 {
+    match pdf.arena_get(p.doc.arena, id) {
+        .Int(v) => v.to_f64(),
+        .Real(_) => {
+            let t = p.text(id)
+            let at: u64 = 0
+            real_at(t, mut at)
+        },
+        _ => 0.0,
+    }
+}
+
+pub fn Pdf.items(p: Pdf, id: pdf.ObjId) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    if pdf.arena_get(p.doc.arena, id) is .Array { start, len } {
+        let all = p.doc.arena.items()
+        for k in 0..len.to_u64() { out.push(all[start.to_u64() + k]) }
+    }
+    out
+}
+
+pub fn Pdf.nums(mut p: Pdf, id: pdf.ObjId) -> Vec<f64> fails { pdf.Error } {
+    let out: Vec<f64> = []
+    for it in p.items(id) {
+        match p.resolve(it)? {
+            .Some(v) => out.push(p.num(v)),
+            .None => out.push(0.0),
+        }
+    }
+    out
+}
+
+pub fn Pdf.num_of(mut p: Pdf, dict: pdf.ObjId, key: str, or: f64) -> f64 fails { pdf.Error } {
+    match p.get(dict, key)? {
+        .Some(v) => p.num(v),
+        .None => or,
+    }
+}
+
+pub fn Pdf.name_of(mut p: Pdf, dict: pdf.ObjId, key: str) -> str fails { pdf.Error } {
+    match p.get(dict, key)? {
+        .Some(v) => p.text(v),
+        .None => "",
+    }
+}
+
+pub fn Pdf.stream(mut p: Pdf, id: pdf.ObjId) -> Vec<u8> fails { pdf.Error } {
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(p.doc.arena, id) else { return [] }
+    let raw = p.data[data_start..(data_start + data_len)]
+    let strict = try pdf.decode_stream_with_dict(p.data, p.doc.arena, p.doc.objstm_pool.view_of(), dict, raw, 268_435_456)
+    match strict {
+        .Ok(v) => v,
+        .Err(e) => {
+            // Old Acrobat writes a zlib header that declares a smaller window than the data uses.
+            if !(p.name_of(id, "Filter")?.contains("FlateDecode")) || data_len < 3 { fail e }
+            let out: Vec<u8> = []
+            let got = try std.compress.deflate.inflate_prefix_into(p.data[(data_start + 2)..(data_start + data_len)], std.compress.deflate.Options.default(), 32768, mut out)
+            if got is .Err(_) && out.len() == 0 { fail e }
+            match p.get(id, "DecodeParms")? {
+                .Some(parms) => {
+                    let pred = p.num_of(parms, "Predictor", 1.0)?.to_u64()
+                    let colors = p.num_of(parms, "Colors", 1.0)?.to_u64()
+                    let bpc = p.num_of(parms, "BitsPerComponent", 8.0)?.to_u64()
+                    let cols = p.num_of(parms, "Columns", 1.0)?.to_u64()
+                    unpredict(move out, pred, colors, bpc, cols)
+                },
+                .None => out,
+            }
+        },
+    }
+}
+
+fn paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = std.i64.abs(p - a.to_i64())
+    let pb = std.i64.abs(p - b.to_i64())
+    let pc = std.i64.abs(p - c.to_i64())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+pub fn unpredict(move d: Vec<u8>, pred: u64, colors: u64, bpc: u64, cols: u64) -> Vec<u8> {
+    if pred < 2 { return d }
+    let bpp = std.num.max(1u64, (colors * bpc + 7) / 8)
+    let row = (colors * bpc * cols + 7) / 8
+    if row == 0 { return d }
+    if pred == 2 {
+        if bpc != 8 { return d }
+        let i: u64 = 0
+        while i < d.len() {
+            if i % row >= bpp { d[i] = ((d[i].to_u32() + d[i - bpp].to_u32()) & 255).to_u8() }
+            i += 1
+        }
+        return d
+    }
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let at: u64 = 0
+    let y: u64 = 0
+    while at + 1 + row <= d.len() {
+        let ft = d[at]
+        let base = y * row
+        for i in 0..row {
+            let x = d[at + 1 + i].to_u32()
+            let a: u32 = if i >= bpp { out[base + i - bpp].to_u32() } else { 0 }
+            let b: u32 = if y > 0 { out[base - row + i].to_u32() } else { 0 }
+            let c: u32 = if y > 0 && i >= bpp { out[base - row + i - bpp].to_u32() } else { 0 }
+            let v = if ft == 1 { x + a } else if ft == 2 { x + b } else if ft == 3 { x + (a + b) / 2 } else if ft == 4 { x + paeth(a, b, c) } else { x }
+            out.push((v & 255).to_u8())
+        }
+        at += 1 + row
+        y += 1
+    }
+    out
+}
+
+pub fn Pdf.page(mut p: Pdf, n: u64) -> Page fails { pdf.Error } {
+    let info = p.pages[n]
+    let obj = pdf.get_obj(p.data, mut p.doc, info.obj_num)?
+    let res: Option<pdf.ObjId> = p.get(obj, "Resources")?
+    if res is .None {
+        if info.inh_resources is .Some(r) { res = p.resolve(r)? }
+    }
+    let media = match p.get(obj, "MediaBox")? {
+        .Some(b) => p.nums(b)?,
+        .None => match info.inh_mediabox {
+            .Some(b) => match p.resolve(b)? {
+                .Some(r) => p.nums(r)?,
+                .None => [],
+            },
+            .None => [],
+        },
+    }
+    let crop = match p.get(obj, "CropBox")? {
+        .Some(b) => p.nums(b)?,
+        .None => match info.inh_cropbox {
+            .Some(b) => match p.resolve(b)? {
+                .Some(r) => p.nums(r)?,
+                .None => [],
+            },
+            .None => [],
+        },
+    }
+    let b: Vec<f64> = if media.len() == 4 { media } else { [0.0, 0.0, 612.0, 792.0] }
+    if crop.len() == 4 {
+        b = [std.num.max(b[0], crop[0]), std.num.max(b[1], crop[1]), std.num.min(b[2], crop[2]), std.num.min(b[3], crop[3])]
+    }
+    let rotate = match p.get(obj, "Rotate")? {
+        .Some(r) => p.num(r).to_i64(),
+        .None => info.inh_rotate ?? 0,
+    }
+    Page { obj, res, x0: b[0], y0: b[1], x1: b[2], y1: b[3], rotate }
+}
+
+pub fn Pdf.contents(mut p: Pdf, page: Page) -> Vec<u8> fails { pdf.Error } {
+    let out: Vec<u8> = []
+    let .Some(c) = p.get(page.obj, "Contents")? else { return out }
+    if p.kind(c) is .Stream { .. } { return p.stream(c)? }
+    for it in p.items(c) {
+        if p.resolve(it)? is .Some(s) {
+            let part = p.stream(s)?
+            for x in part { out.push(x) }
+            out.push(10)
+        }
+    }
+    out
+}

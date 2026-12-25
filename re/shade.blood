@@ -1,0 +1,147 @@
+namespace re
+
+pub struct Shade {
+    radial: bool
+    geo: [f32; 6]
+    colors: Vec<gfx.Color>
+    tile: i32
+    m: [f64; 6]
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// A PDF function of one input: types 0 (sampled), 2 (exponential) and 3 (stitching); empty for anything else.
+pub fn eval_fn(mut p: Pdf, f: pdf.ObjId, x: f64, depth: u64) -> Vec<f64> fails { pdf.Error } {
+    if depth > 6 { return [] }
+    if p.kind(f) is .Array { .. } {
+        let out: Vec<f64> = []
+        for it in p.items(f) {
+            let .Some(g) = p.resolve(it)? else { return [] }
+            let v = eval_fn(mut p, g, x, depth + 1)?
+            if v.len() == 0 { return [] }
+            out.push(v[0])
+        }
+        return out
+    }
+    let dom: Vec<f64> = match p.get(f, "Domain")? {
+        .Some(d) => p.nums(d)?,
+        .None => [0.0, 1.0],
+    }
+    let lo = if dom.len() > 1 { dom[0] } else { 0.0 }
+    let hi = if dom.len() > 1 { dom[1] } else { 1.0 }
+    let t = std.num.clamp(x, lo, hi)
+    let kind = p.num_of(f, "FunctionType", -1.0)?
+    if kind == 2.0 {
+        let c0: Vec<f64> = match p.get(f, "C0")? {
+            .Some(v) => p.nums(v)?,
+            .None => [0.0],
+        }
+        let c1: Vec<f64> = match p.get(f, "C1")? {
+            .Some(v) => p.nums(v)?,
+            .None => [1.0],
+        }
+        let n = p.num_of(f, "N", 1.0)?
+        let k = if n == 1.0 { t } else { std.f64.pow(t, n) }
+        let out: Vec<f64> = []
+        for i in 0..std.num.min(c0.len(), c1.len()) { out.push(lerp(c0[i], c1[i], k)) }
+        return out
+    }
+    if kind == 3.0 {
+        let .Some(fs) = p.get(f, "Functions")? else { return [] }
+        let funcs = p.items(fs)
+        let bounds: Vec<f64> = match p.get(f, "Bounds")? {
+            .Some(v) => p.nums(v)?,
+            .None => [],
+        }
+        let enc: Vec<f64> = match p.get(f, "Encode")? {
+            .Some(v) => p.nums(v)?,
+            .None => [],
+        }
+        if funcs.len() == 0 { return [] }
+        let k: u64 = 0
+        while k < bounds.len() && k + 1 < funcs.len() && t >= bounds[k] { k += 1 }
+        let a = if k == 0 { lo } else { bounds[k - 1] }
+        let b = if k < bounds.len() { bounds[k] } else { hi }
+        let e0 = if k * 2 + 1 < enc.len() { enc[k * 2] } else { 0.0 }
+        let e1 = if k * 2 + 1 < enc.len() { enc[k * 2 + 1] } else { 1.0 }
+        let u = if b == a { e0 } else { lerp(e0, e1, (t - a) / (b - a)) }
+        let .Some(g) = p.resolve(funcs[k])? else { return [] }
+        return eval_fn(mut p, g, u, depth + 1)?
+    }
+    if kind == 0.0 {
+        let size: Vec<f64> = match p.get(f, "Size")? {
+            .Some(v) => p.nums(v)?,
+            .None => [],
+        }
+        let range: Vec<f64> = match p.get(f, "Range")? {
+            .Some(v) => p.nums(v)?,
+            .None => [],
+        }
+        let bps = p.num_of(f, "BitsPerSample", 8.0)?.to_u64()
+        if size.len() != 1 || range.len() < 2 || !(bps == 8 || bps == 16) { return [] }
+        let n = size[0].to_u64()
+        let m = range.len() / 2
+        if n == 0 { return [] }
+        let data = p.stream(f)?
+        let pos = if hi == lo { 0.0 } else { (t - lo) / (hi - lo) * (n - 1).to_f64() }
+        let i0 = std.num.min(pos.to_u64(), n - 1)
+        let i1 = std.num.min(i0 + 1, n - 1)
+        let fr = pos - i0.to_f64()
+        let top: f64 = if bps == 8 { 255.0 } else { 65535.0 }
+        let out: Vec<f64> = []
+        for c in 0..m {
+            let s0 = if bps == 8 { at_or(data, i0 * m + c).to_f64() } else { (at_or(data, (i0 * m + c) * 2) * 256 + at_or(data, (i0 * m + c) * 2 + 1)).to_f64() }
+            let s1 = if bps == 8 { at_or(data, i1 * m + c).to_f64() } else { (at_or(data, (i1 * m + c) * 2) * 256 + at_or(data, (i1 * m + c) * 2 + 1)).to_f64() }
+            out.push(lerp(range[c * 2], range[c * 2 + 1], lerp(s0, s1, fr) / top))
+        }
+        return out
+    }
+    []
+}
+
+pub fn load_shade(mut p: Pdf, res: Option<pdf.ObjId>, sh: pdf.ObjId) -> Option<Shade> fails { pdf.Error } {
+    let kind = p.num_of(sh, "ShadingType", 0.0)?
+    if !(kind == 2.0 || kind == 3.0) { return .None }
+    let .Some(co) = p.get(sh, "Coords")? else { return .None }
+    let c = p.nums(co)?
+    if c.len() != (if kind == 2.0 { 4 } else { 6 }) { return .None }
+    let cs = match p.get(sh, "ColorSpace")? {
+        .Some(v) => colorspace(mut p, res, v, 0)?,
+        .None => cs_simple(0),
+    }
+    let dom: Vec<f64> = match p.get(sh, "Domain")? {
+        .Some(d) => p.nums(d)?,
+        .None => [0.0, 1.0],
+    }
+    let .Some(f) = p.get(sh, "Function")? else { return .None }
+    let colors: Vec<gfx.Color> = []
+    let steps: u64 = 32
+    for i in 0..=steps {
+        let t = if dom.len() > 1 { lerp(dom[0], dom[1], i.to_f64() / steps.to_f64()) } else { i.to_f64() / steps.to_f64() }
+        let v = eval_fn(mut p, f, t, 0)?
+        if v.len() == 0 { return .None }
+        colors.push(cs_color(cs, v, gfx.BLACK))
+    }
+    let extend = match p.get(sh, "Extend")? {
+        .Some(e) => {
+            let items = p.items(e)
+            let both = items.len() == 2
+            for it in items {
+                if p.resolve(it)? is .Some(b) {
+                    if !(p.kind(b) is .Bool(true)) { both = false }
+                }
+            }
+            both
+        },
+        .None => false,
+    }
+    let geo: [f32; 6] = if kind == 2.0 { [c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32(), 0.0, 0.0] }
+        else { [c[3].to_f32(), c[4].to_f32(), c[5].to_f32(), c[0].to_f32(), c[1].to_f32(), c[2].to_f32()] }
+    .Some(Shade { radial: kind == 3.0, geo, colors, tile: if extend { gfx.TILE_CLAMP } else { gfx.TILE_DECAL }, m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] })
+}
+
+pub fn Shade.shader(s: Shade, local: gfx.Matrix) -> gfx.Shader {
+    let stops = gfx.Stops { colors: s.colors.clone(), tile: s.tile, premultiplied: false, matrix: local }
+    if s.radial { gfx.Shader.radial(s.geo[0], s.geo[1], s.geo[2], s.geo[3], s.geo[4], s.geo[5], stops) }
+    else { gfx.Shader.linear(s.geo[0], s.geo[1], s.geo[2], s.geo[3], stops) }
+}

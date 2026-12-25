@@ -31,3 +31,5 @@ lima.yaml
 .vscode
 *.log
 *.epub
+
+.blood/

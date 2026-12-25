@@ -1,0 +1,129 @@
+namespace re
+
+priv fn t_index(mut out: std.bytes.Bytes, items: [Vec<u8>]) {
+    out.push_u16_be(items.len().to_u16())
+    if items.len() == 0 { return }
+    out.push_byte(2)
+    let at: u64 = 1
+    out.push_u16_be(1)
+    for x in items {
+        at += x.len()
+        out.push_u16_be(at.to_u16())
+    }
+    for x in items { out.push_bytes(x) }
+}
+
+/// Four glyphs whose strings are "foo" (SID 391) and "ba" (392). An empty charset or encoding leaves the operator at 0.
+priv fn t_font(charset: [u8], encoding: [u8], cid: bool) -> Vec<u8> {
+    let top_len: u64 = if cid { 23 } else { 18 }
+    let base = 4 + 8 + 7 + top_len + 14 + 2
+    let top = std.bytes.Bytes.new()
+    if cid { for b in [139u8, 139, 139, 12, 30] { top.push_byte(b) } }
+    let places = [(15u8, if charset.len() == 0 { 0 } else { base }), (16, if encoding.len() == 0 { 0 } else { base + charset.len() }), (17, base + charset.len() + encoding.len())]
+    for (op, at) in places {
+        top.push_byte(29)
+        top.push_u32_be(at.to_u32())
+        top.push_byte(op)
+    }
+    let out = std.bytes.Bytes.new()
+    for b in [1u8, 0, 4, 2] { out.push_byte(b) }
+    t_index(mut out, [std.bytes.of_str("A")])
+    t_index(mut out, [std.bytes.Bytes.into_vec(move top)])
+    t_index(mut out, [std.bytes.of_str("foo"), std.bytes.of_str("ba")])
+    t_index(mut out, [])
+    assert out.len() == base
+    out.push_bytes(charset)
+    out.push_bytes(encoding)
+    t_index(mut out, [[14], [14], [14], [14]])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn t_opens(d: [u8], glyphs: u32) -> bool { ot.Face.from_bytes(cff_as_otf(d, glyphs), 0).is_some() }
+
+test "name tables" {
+    assert encoding_names(0).len() == 256 && encoding_names(1).len() == 256 && encoding_names(2).len() == 256
+    assert encoding_names(0)[174] == "fi"
+    assert encoding_names(1)[0x92] == "quoteright"
+    assert encoding_names(1)[0x7F] == "bullet" && encoding_names(1)[0xAD] == "hyphen" && encoding_names(1)[31] == ".notdef"
+    assert encoding_names(2)[0xDE] == "fi" && encoding_names(2)[0xDB] == "currency" && encoding_names(2)[0xBD] == "Omega"
+    assert std_string(0) == ".notdef" && std_string(1) == "space" && std_string(390) == "Semibold" && std_string(391) == ""
+}
+
+test "glyph names become code points" {
+    assert glyph_unicode("eacute") == 0xE9
+    for pair in AGL.split(" ") {
+        let p = std.text.split_once(pair, ":")?
+        assert std.text.fmt_hex_u64_upper(glyph_unicode(p.before).to_u64(), 4) == p.after
+    }
+    assert glyph_unicode("uni20AC") == 0x20AC && glyph_unicode("u1F600") == 0x1F600 && glyph_unicode("u0041") == 0x41
+    for bad in ["", "nosuch", "uni20A", "uni20AC0041", "uniD800", "u110000", "u12", "~", " ", ":"] { assert glyph_unicode(bad) == 0 }
+}
+
+test "charset and encoding format 0" {
+    let d = t_font([0, 0, 34, 1, 135, 1, 136], [0, 3, 65, 200, 66], false)
+    let c = cff_info(d)
+    assert c.ok && !c.cid && c.glyphs == 4 && c.cids.is_empty()
+    assert c.names == [".notdef", "A", "foo", "ba"]
+    assert c.builtin.len() == 256 && c.builtin[65] == 1 && c.builtin[200] == 2 && c.builtin[66] == 3 && c.builtin[67] == 0
+    assert c.gid_of_name("foo") == 2 && c.gid_of_name("zip") == 0
+    assert t_opens(d, c.glyphs)
+}
+
+test "charset and encoding format 1" {
+    let c = cff_info(t_font([1, 0, 34, 1, 1, 135, 0], [1, 2, 97, 1, 48, 0], false))
+    assert c.ok && c.names == [".notdef", "A", "B", "foo"]
+    assert c.builtin[97] == 1 && c.builtin[98] == 2 && c.builtin[48] == 3 && c.builtin[99] == 0
+}
+
+test "charset format 2 with the standard encoding" {
+    let c = cff_info(t_font([2, 0, 34, 0, 2], [], false))
+    assert c.ok && c.names == [".notdef", "A", "B", "C"]
+    assert c.builtin[65] == 1 && c.builtin[67] == 3 && c.builtin[68] == 0
+}
+
+test "predefined charset" {
+    let c = cff_info(t_font([], [], false))
+    assert c.ok && c.names == [".notdef", "space", "exclam", "quotedbl"] && c.builtin[33] == 2
+}
+
+test "cid charset" {
+    let c = cff_info(t_font([2, 1, 0, 0, 2], [], true))
+    assert c.ok && c.cid && c.names.is_empty() && c.builtin.is_empty() && c.cids == [0, 256, 257, 258]
+}
+
+test "broken fonts are refused" {
+    assert !cff_info([]).ok
+    assert !cff_info(std.bytes.of_str("this is not a font at all")).ok
+    assert !cff_info(Vec.from_fn(64) { _ => 0xFFu8 }).ok
+    assert !cff_info(Vec.from_fn(64) { _ => 1u8 }).ok
+    let d = t_font([1, 0, 34, 1, 1, 135, 0], [1, 2, 97, 1, 48, 0], false)
+    for n in 0..d.len() { assert !cff_info(d[0..n]).ok }
+    for i in 0..d.len() {
+        for b in 0..256 {
+            let bad = d.clone()
+            bad[i] = b.to_u8()
+            let c = cff_info(bad)
+            assert !c.ok || c.names.len() == c.glyphs.to_u64() || c.cid
+        }
+    }
+}
+
+test "a system font" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("/System/Library/Fonts/Supplemental/STIXGeneral.otf") catch { std.sys.IoError { .. } => return }
+        let d = file[0..0]
+        for i in 0..cff_u16(file, 4).to_u64() {
+            let e = 12 + i * 16
+            if cff_u32(file, e) == 0x43464620 {
+                let at = cff_u32(file, e + 8).to_u64()
+                d = file[at..at + cff_u32(file, e + 12).to_u64()]
+            }
+        }
+        let c = cff_info(d)
+        assert c.ok && !c.cid && c.names.len() == c.glyphs.to_u64()
+        let a = c.gid_of_name("A")
+        assert a != 0 && c.builtin[65] == a
+        let .Some(f) = ot.Face.from_bytes(cff_as_otf(d, c.glyphs), 0) else { assert false; return }
+        assert f.glyph_of_code(65) == a && f.glyph_of_code(174) == c.gid_of_name("fi")
+    }
+}
