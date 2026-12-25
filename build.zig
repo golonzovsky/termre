@@ -61,7 +61,9 @@ pub fn build(b: *std.Build) void {
 
     var useVendorMupdf = true;
     const root = b.root.root_dir.path orelse ".";
-    const prefix = b.fmt("{s}/mupdf-out", .{root});
+    const mupdf_prefix = b.option([]const u8, "mupdf-prefix", "Link a prebuilt static mupdf from this prefix instead of building deps/mupdf");
+    const blood_lib = b.option([]const u8, "blood-lib", "Directory with libre.a and re.h: links the Blood PDF engine, selected at run time by RE_ENGINE=blood");
+    const prefix = mupdf_prefix orelse b.fmt("{s}/mupdf-out", .{root});
 
     b.root.root_dir.handle.access(b.graph.io, "deps/mupdf/Makefile", .{}) catch |err| {
         if (err == error.FileNotFound) {
@@ -71,6 +73,7 @@ pub fn build(b: *std.Build) void {
             return;
         }
     };
+    if (mupdf_prefix != null) useVendorMupdf = false;
     if (useVendorMupdf) patchMupdfContextH(b);
 
     const cpu_count = std.Thread.getCpuCount() catch 1;
@@ -127,6 +130,9 @@ pub fn build(b: *std.Build) void {
         exe.step.dependOn(&mupdf_build_step.step);
         addMupdfStatic(exe_mod, b, prefix);
         b.installArtifact(exe);
+    } else if (mupdf_prefix != null) {
+        addMupdfStatic(exe_mod, b, prefix);
+        b.installArtifact(exe);
     } else {
         addMupdfDynamic(exe_mod, target.result);
         b.installArtifact(exe);
@@ -143,13 +149,21 @@ pub fn build(b: *std.Build) void {
     if (useVendorMupdf) {
         c_mod.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{prefix}) });
         c_mod.run.step.dependOn(&mupdf_build_step.step);
+    } else if (mupdf_prefix != null) {
+        c_mod.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{prefix}) });
     } else if (target.result.os.tag == .macos) {
         c_mod.addIncludePath(.{ .cwd_relative = if (target.result.cpu.arch == .aarch64) "/opt/homebrew/include" else "/usr/local/include" });
     } else {
         c_mod.addIncludePath(.{ .cwd_relative = "/home/linuxbrew/.linuxbrew/include" });
     }
     exe_mod.addImport("c", c_mod.mod);
-    exe_mod.addCSourceFile(.{ .file = .{ .cwd_relative = b.fmt("{s}/src/mupdf-z/fitz-z.c", .{root}) } });
+    if (blood_lib) |dir| {
+        exe_mod.addIncludePath(.{ .cwd_relative = dir });
+        exe_mod.addObjectFile(.{ .cwd_relative = b.fmt("{s}/libre.a", .{dir}) });
+        exe_mod.addCSourceFile(.{ .file = .{ .cwd_relative = b.fmt("{s}/src/mupdf-z/fitz-z.c", .{root}) }, .flags = &.{"-DRE_BLOOD"} });
+    } else {
+        exe_mod.addCSourceFile(.{ .file = .{ .cwd_relative = b.fmt("{s}/src/mupdf-z/fitz-z.c", .{root}) } });
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.addPassthruArgs();

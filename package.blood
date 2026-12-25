@@ -3,6 +3,7 @@ Package {
     version: "0.16.0"
     src: "re"
     entry: "re.main"
+    ffi: Ffi { symbols: ["re_*"] }
     deps: [
         Dep { name: "pdf", source: .Blood }
         Dep { name: "image", source: .Blood }

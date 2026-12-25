@@ -828,6 +828,11 @@ fn Interp.annots(mut it: Interp, mut p: Pdf, page: Page) needs { std.sys.Fs } fa
 }
 
 pub fn render_page(mut p: Pdf, n: u64, zoom: f64) -> (image.Image, Stats) needs { std.sys.Fs } fails { pdf.Error } {
+    render_region(mut p, n, zoom, 0, 0, 0, 0)?
+}
+
+/// Page `n` at `zoom`, or the `w` by `h` pixels of it whose top left is at `x`, `y`; a `w` of 0 means the whole page.
+pub fn render_region(mut p: Pdf, n: u64, zoom: f64, x: i32, y: i32, w: i32, h: i32) -> (image.Image, Stats) needs { std.sys.Fs } fails { pdf.Error } {
     let page = p.page(n)?
     let w0 = (page.x1 - page.x0) * zoom
     let h0 = (page.y1 - page.y0) * zoom
@@ -837,9 +842,10 @@ pub fn render_page(mut p: Pdf, n: u64, zoom: f64) -> (image.Image, Stats) needs 
     else if turn == 180 { base = mul6(base, [-1.0, 0.0, 0.0, -1.0, w0, h0]) }
     else if turn == 270 { base = mul6(base, [0.0, -1.0, 1.0, 0.0, 0.0, w0]) }
     let sideways = turn == 90 || turn == 270
-    let w = std.f64.ceil((if sideways { h0 } else { w0 }) - 0.001).to_i32()
-    let h = std.f64.ceil((if sideways { w0 } else { h0 }) - 0.001).to_i32()
-    let it = Interp.new(w, h)
+    let cw = if w > 0 { w } else { std.f64.ceil((if sideways { h0 } else { w0 }) - 0.001).to_i32() }
+    let ch = if w > 0 { h } else { std.f64.ceil((if sideways { w0 } else { h0 }) - 0.001).to_i32() }
+    if w > 0 { base = mul6(base, [1.0, 0.0, 0.0, 1.0, -x.to_f64(), -y.to_f64()]) }
+    let it = Interp.new(cw, ch)
     it.canvas.set_matrix(css6(base))
     it.base = css6(base)
     let body = p.contents(page)?
@@ -849,8 +855,8 @@ pub fn render_page(mut p: Pdf, n: u64, zoom: f64) -> (image.Image, Stats) needs 
         it.canvas.restore(it.store)
     }
     it.annots(mut p, page)?
-    let px = it.canvas.pixels(0, 0, w, h)
-    (image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }, it.stats)
+    let px = it.canvas.pixels(0, 0, cw, ch)
+    (image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: px }, it.stats)
 }
 
 /// The text of page `n`, in points with the origin at the page's top left.

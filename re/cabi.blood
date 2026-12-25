@@ -1,0 +1,98 @@
+namespace re
+
+priv struct Open {
+    priv doc: Pdf
+}
+
+/// A handle for the PDF at `path`, 0 if it cannot be read.
+@export("re_open")
+pub fn c_open(path: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        let name = std.text.from_utf8_slice(path) ?? ""
+        let data: Vec<u8> = std.sys.Fs.read(name) catch { _ => [] }
+        if data.len() == 0 { return 0 }
+        let opened = try Pdf.open(move data)
+        match opened {
+            .Ok(p) => match std.hot.try_box_new_shared<Open>(Open { doc: move p }) {
+                .Ok(h) => h,
+                .Err(_) => 0,
+            },
+            .Err(_) => 0,
+        }
+    }
+}
+
+@export("re_close")
+pub fn c_close(handle: u64) {
+    let _ = std.hot.try_box_drop<Open>(handle)
+}
+
+@export("re_page_count")
+pub fn c_page_count(handle: u64) -> i32 {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return -1 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    state.doc.pages.len().to_i32()
+}
+
+/// Writes the page's width and height in points, as shown (after rotation); false if there is no such page.
+@export("re_page_size")
+pub fn c_page_size(handle: u64, page: u32, mut out: [f32]) -> bool {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return false }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    if page.to_u64() >= state.doc.pages.len() || out.len() < 2 { return false }
+    let got = try state.doc.page(page.to_u64())
+    let .Ok(pg) = got else { return false }
+    let sideways = ((pg.rotate % 180) + 180) % 180 == 90
+    let w = (pg.x1 - pg.x0).to_f32()
+    let h = (pg.y1 - pg.y0).to_f32()
+    out[0] = if sideways { h } else { w }
+    out[1] = if sideways { w } else { h }
+    true
+}
+
+/// Draws the page at `zoom` into `out` as RGB rows and writes its pixel size to `dims`. Returns the bytes written,
+/// the negated size needed when `out` is too small, or 0 on failure.
+@export("re_render")
+pub fn c_render(handle: u64, page: u32, zoom: f32, mut out: [u8], mut dims: [i32]) -> i64 {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    if page.to_u64() >= state.doc.pages.len() || dims.len() < 2 { return 0 }
+    provide { std.sys.Host } {
+        let got = try render_page(mut state.doc, page.to_u64(), zoom.to_f64())
+        let .Ok(pair) = got else { return 0 }
+        let (img, _) = pair
+        dims[0] = img.w.to_i32()
+        dims[1] = img.h.to_i32()
+        let n = img.w.to_u64() * img.h.to_u64()
+        if out.len() < n * 3 { return -(n * 3).to_i64() }
+        for i in 0..n {
+            out[i * 3] = img.pixels[i * 4]
+            out[i * 3 + 1] = img.pixels[i * 4 + 1]
+            out[i * 3 + 2] = img.pixels[i * 4 + 2]
+        }
+        (n * 3).to_i64()
+    }
+}
+
+/// Draws the `w` by `h` pixels of the page at `zoom` whose top left is at `x`, `y` into `out` as RGB rows. Returns the
+/// bytes written, the negated size needed when `out` is too small, or 0 on failure.
+@export("re_render_region")
+pub fn c_render_region(handle: u64, page: u32, zoom: f32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i64 {
+    if w <= 0 || h <= 0 || w > 32768 || h > 32768 { return 0 }
+    let n = w.to_u64() * h.to_u64()
+    if out.len() < n * 3 { return -(n * 3).to_i64() }
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    if page.to_u64() >= state.doc.pages.len() { return 0 }
+    provide { std.sys.Host } {
+        let got = try render_region(mut state.doc, page.to_u64(), zoom.to_f64(), x, y, w, h)
+        let .Ok(pair) = got else { return 0 }
+        let (img, _) = pair
+        for i in 0..n {
+            out[i * 3] = img.pixels[i * 4]
+            out[i * 3 + 1] = img.pixels[i * 4 + 1]
+            out[i * 3 + 2] = img.pixels[i * 4 + 2]
+        }
+        (n * 3).to_i64()
+    }
+}

@@ -3,10 +3,81 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef RE_BLOOD
+#include "re.h"
+#include <pthread.h>
+#include <stdlib.h>
+#include <time.h>
+
+// The Blood engine draws pages when RE_ENGINE=blood; mupdf still does everything else.
+static pthread_mutex_t re_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { fz_document *doc; uint64_t handle; } re_docs[8];
+static int re_next;
+static __thread int re_entered;
+
+static int re_enabled(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("RE_ENGINE");
+    on = e && !strcmp(e, "blood");
+  }
+  return on;
+}
+
+static void re_track(fz_document *doc, const char *filename) {
+  if (!doc || !re_enabled()) return;
+  pthread_mutex_lock(&re_mu);
+  if (!re_entered) { blood_thread_enter(); re_entered = 1; }
+  int slot = re_next++ % 8;
+  if (re_docs[slot].handle) re_close(re_docs[slot].handle);
+  re_docs[slot].doc = doc;
+  re_docs[slot].handle = re_open((const uint8_t *)filename, strlen(filename));
+  pthread_mutex_unlock(&re_mu);
+}
+
+static int re_draw(fz_page *page, fz_matrix ctm, fz_pixmap *pix) {
+  if (!re_enabled() || ctm.b != 0 || ctm.c != 0 || ctm.a <= 0 || ctm.a != ctm.d || pix->n != 3) return 0;
+  int ok = 0;
+  pthread_mutex_lock(&re_mu);
+  if (!re_entered) { blood_thread_enter(); re_entered = 1; }
+  uint64_t handle = 0;
+  for (int i = 0; i < 8; i++)
+    if (re_docs[i].doc == page->doc) handle = re_docs[i].handle;
+  if (handle) {
+    size_t need = (size_t)pix->w * (size_t)pix->h * 3;
+    unsigned char *buf = malloc(need);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (buf && re_render_region(handle, (uint32_t)page->number, ctm.a, pix->x - (int)lroundf(ctm.e), pix->y - (int)lroundf(ctm.f),
+                                pix->w, pix->h, buf, need) == (int64_t)need) {
+      for (int y = 0; y < pix->h; y++)
+        memcpy(pix->samples + (size_t)y * (size_t)pix->stride, buf + (size_t)y * (size_t)pix->w * 3, (size_t)pix->w * 3);
+      ok = 1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const char *log = getenv("RE_ENGINE_LOG");
+    if (log) {
+      FILE *f = fopen(log, "a");
+      if (f) {
+        fprintf(f, "page=%d zoom=%.3f size=%dx%d ok=%d ms=%.1f\n", page->number + 1, ctm.a, pix->w, pix->h, ok,
+                (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+        fclose(f);
+      }
+    }
+    free(buf);
+  }
+  pthread_mutex_unlock(&re_mu);
+  return ok;
+}
+#endif
+
 fz_document *fz_open_document_z(fz_context *ctx, const char *filename) {
   fz_document *doc = NULL;
   fz_try(ctx) { doc = fz_open_document(ctx, filename); }
   fz_catch(ctx) {}
+#ifdef RE_BLOOD
+  re_track(doc, filename);
+#endif
   return doc;
 }
 
@@ -655,6 +726,9 @@ fz_pixmap *fz_new_pixmap_rgb_z(fz_context *ctx, fz_irect bbox) {
 }
 
 int fz_run_page_into_z(fz_context *ctx, fz_page *page, fz_matrix ctm, fz_pixmap *pix) {
+#ifdef RE_BLOOD
+  if (re_draw(page, ctm, pix)) return 1;
+#endif
   fz_device *dev = NULL;
   int ok = 1;
   fz_var(dev);
