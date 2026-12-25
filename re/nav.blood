@@ -1,0 +1,331 @@
+namespace re
+
+pub struct OutlineItem {
+    pub title: str
+    pub depth: u32
+    pub page: i64
+    pub x: f64
+    pub y: f64
+    pub uri: str
+}
+
+pub struct Link {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub page: i64
+    pub x: f64
+    pub y: f64
+    pub uri: str
+}
+
+priv struct Target { page: i64 = -1, x: f64 = 0.0, y: f64 = 0.0, uri: str = "" }
+
+priv struct Nav {
+    pages: Map<u32, i64>
+    dests: Option<pdf.ObjId>
+    names: Option<pdf.ObjId>
+}
+
+const NAV_MAX_ITEMS: u64 = 100_000
+const NAV_MAX_DEPTH: u32 = 64
+const PDFDOC_18: [u32; 8] = [0x2D8, 0x2C7, 0x2C6, 0x2D9, 0x2DD, 0x2DB, 0x2DA, 0x2DC]
+const PDFDOC_80: [u32; 33] = [
+    0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x192, 0x2044, 0x2039, 0x203A, 0x2212,
+    0x2030, 0x201E, 0x201C, 0x201D, 0x2018, 0x2019, 0x201A, 0x2122, 0xFB01, 0xFB02, 0x141,
+    0x152, 0x160, 0x178, 0x17D, 0x131, 0x142, 0x153, 0x161, 0x17E, 0, 0x20AC,
+]
+
+priv fn push_text(mut s: str, c: u32) {
+    if (c >= 32 && c != 127) || c == 9 || c == 10 { std.text.push_scalar(mut s, c) }
+}
+
+priv fn utf16_text(b: [u8], big: bool) -> str {
+    let hi: u64 = if big { 0 } else { 1 }
+    let units: Vec<u32> = []
+    let i: u64 = 2
+    while i + 1 < b.len() {
+        units.push(b[i + hi].to_u32() * 256 + b[i + 1 - hi].to_u32())
+        i += 2
+    }
+    let out = ""
+    let n = units.len()
+    let k: u64 = 0
+    while k < n {
+        let c = units[k]
+        // ESC lang [country] ESC is an embedded language code, not text.
+        if c == 27 && k + 2 < n && units[k + 2] == 27 { k += 3 }
+        else if c == 27 && k + 3 < n && units[k + 3] == 27 { k += 4 }
+        else if c >= 0xD800 && c < 0xDC00 && k + 1 < n && units[k + 1] >= 0xDC00 && units[k + 1] < 0xE000 {
+            push_text(mut out, 0x10000 + (c - 0xD800) * 1024 + units[k + 1] - 0xDC00)
+            k += 2
+        } else {
+            push_text(mut out, if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c })
+            k += 1
+        }
+    }
+    out
+}
+
+pub fn pdf_text(b: [u8]) -> str {
+    let n = b.len()
+    if n >= 2 && b[0] == 0xFE && b[1] == 0xFF { return utf16_text(b, true) }
+    if n >= 2 && b[0] == 0xFF && b[1] == 0xFE { return utf16_text(b, false) }
+    let out = ""
+    if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        let s = std.text.from_utf8_lossy(b[3..n])
+        for c in s.chars() { push_text(mut out, c) }
+        return out
+    }
+    for x in b {
+        let c = x.to_u32()
+        push_text(mut out, if c >= 0x18 && c < 0x20 { PDFDOC_18[(c - 0x18).to_u64()] } else if c >= 0x80 && c <= 0xA0 { PDFDOC_80[(c - 0x80).to_u64()] } else { c })
+    }
+    out
+}
+
+priv fn Pdf.key_bytes(p: Pdf, id: pdf.ObjId) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if p.kind(id) is .Name(s) {
+        pdf.push_span(mut out, p.data, p.doc.arena.pool(), p.doc.objstm_pool.view_of(), s)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    p.bytes(id)
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i].to_i64() - b[i].to_i64() }
+    }
+    a.len().to_i64() - b.len().to_i64()
+}
+
+priv fn cmp_key(mut p: Pdf, id: pdf.ObjId, key: [u8]) -> i64 fails { pdf.Error } {
+    match p.resolve(id)? {
+        .Some(k) => cmp_bytes(p.bytes(k), key),
+        .None => -1,
+    }
+}
+
+priv fn name_lookup(mut p: Pdf, node: pdf.ObjId, key: [u8], depth: u64, mut fuel: u64) -> Option<pdf.ObjId> fails { pdf.Error } {
+    if depth > 32 || fuel == 0 { return .None }
+    fuel -= 1
+    if p.get(node, "Names")? is .Some(names) {
+        let kv = p.items(names)
+        let n = kv.len() / 2
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let c = cmp_key(mut p, kv[mid * 2], key)?
+            if c == 0 { return .Some(kv[mid * 2 + 1]) }
+            if c < 0 { lo = mid + 1 } else { hi = mid }
+        }
+        // Some producers leave the leaf unsorted.
+        for i in 0..n {
+            if cmp_key(mut p, kv[i * 2], key)? == 0 { return .Some(kv[i * 2 + 1]) }
+        }
+    }
+    if p.get(node, "Kids")? is .Some(kids) {
+        for k in p.items(kids) {
+            let .Some(kid) = p.resolve(k)? else { continue }
+            if p.get(kid, "Limits")? is .Some(l) {
+                let lim = p.items(l)
+                if lim.len() == 2 {
+                    if cmp_key(mut p, lim[0], key)? > 0 || cmp_key(mut p, lim[1], key)? < 0 { continue }
+                }
+            }
+            if name_lookup(mut p, kid, key, depth + 1, mut fuel)? is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+priv fn Nav.open(mut p: Pdf) -> Nav fails { pdf.Error } {
+    let pages: Map<u32, i64> = Map.new()
+    for i in 0..p.pages.len() {
+        let num = p.pages[i].obj_num
+        if num != 0 && !pages.contains(num) { pages.insert(num, i.to_i64()) }
+    }
+    let nav = Nav { pages, dests: .None, names: .None }
+    if catalog(mut p)? is .Some(root) {
+        nav.dests = p.get(root, "Dests")?
+        if p.get(root, "Names")? is .Some(names) { nav.names = p.get(names, "Dests")? }
+    }
+    nav
+}
+
+priv fn catalog(mut p: Pdf) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some((num, _)) = p.doc.root_ref else { return .None }
+    .Some(pdf.get_obj(p.data, mut p.doc, num)?)
+}
+
+priv fn coord(mut p: Pdf, a: [pdf.ObjId], i: u64) -> f64 fails { pdf.Error } {
+    if i >= a.len() { return 0.0 }
+    match p.resolve(a[i])? {
+        .Some(v) => p.num(v),
+        .None => 0.0,
+    }
+}
+
+priv fn explicit_dest(mut p: Pdf, nav: Nav, a: [pdf.ObjId]) -> Target fails { pdf.Error } {
+    let t = Target {}
+    if a.len() == 0 { return t }
+    match p.kind(a[0]) {
+        .Ref { num, .. } => {
+            t.page = nav.pages.lookup(num) ?? -1
+            if t.page < 0 {
+                if p.resolve(a[0])? is .Some(v) {
+                    if p.kind(v) is .Int(k) { t.page = k }
+                }
+            }
+        },
+        .Int(k) => t.page = k,
+        _ => {},
+    }
+    if t.page < 0 || t.page >= p.pages.len().to_i64() { return Target {} }
+    if a.len() < 2 { return t }
+    let .Some(f) = p.resolve(a[1])? else { return t }
+    let fit = bare(p.text(f))
+    if fit == "XYZ" {
+        t.x = coord(mut p, a, 2)?
+        t.y = coord(mut p, a, 3)?
+    } else if fit == "FitH" || fit == "FitBH" {
+        t.y = coord(mut p, a, 2)?
+    } else if fit == "FitV" || fit == "FitBV" {
+        t.x = coord(mut p, a, 2)?
+    } else if fit == "FitR" {
+        t.x = coord(mut p, a, 2)?
+        t.y = coord(mut p, a, 5)?
+    }
+    t
+}
+
+priv fn dest_target(mut p: Pdf, nav: Nav, id: pdf.ObjId, depth: u64) -> Target fails { pdf.Error } {
+    if depth > 8 { return Target {} }
+    match p.kind(id) {
+        .Array { .. } => explicit_dest(mut p, nav, p.items(id))?,
+        .Dict { .. } => match p.get(id, "D")? {
+            .Some(d) => dest_target(mut p, nav, d, depth + 1)?,
+            .None => Target {},
+        },
+        .Name(_) | .Str(_) => {
+            let key = p.key_bytes(id)
+            let hit: Option<pdf.ObjId> = .None
+            if nav.dests is .Some(d) { hit = pdf.dict_get(p.data, p.doc.arena, p.doc.objstm_pool.view_of(), d, key) }
+            if hit is .None {
+                let fuel: u64 = 100_000
+                if nav.names is .Some(tree) { hit = name_lookup(mut p, tree, key, 0, mut fuel)? }
+            }
+            let .Some(raw) = hit else { return Target {} }
+            match p.resolve(raw)? {
+                .Some(v) => dest_target(mut p, nav, v, depth + 1)?,
+                .None => Target {},
+            }
+        },
+        _ => Target {},
+    }
+}
+
+priv fn target_of(mut p: Pdf, nav: Nav, item: pdf.ObjId) -> Target fails { pdf.Error } {
+    if p.get(item, "Dest")? is .Some(d) { return dest_target(mut p, nav, d, 0)? }
+    let .Some(a) = p.get(item, "A")? else { return Target {} }
+    let s = bare(p.name_of(a, "S")?)
+    if s == "GoTo" {
+        if p.get(a, "D")? is .Some(d) { return dest_target(mut p, nav, d, 0)? }
+    }
+    if s == "URI" {
+        if p.get(a, "URI")? is .Some(u) { return Target { uri: uri_text(p.bytes(u)) } }
+    }
+    Target {}
+}
+
+priv fn uri_text(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) catch { _ => pdf_text(b) }
+}
+
+priv fn walk_outline(mut p: Pdf, nav: Nav, parent: pdf.ObjId, depth: u32, mut seen: Set<u32>, mut out: Vec<OutlineItem>) fails { pdf.Error } {
+    if depth >= NAV_MAX_DEPTH { return }
+    let from = parent
+    let key = "First"
+    while out.len() < NAV_MAX_ITEMS {
+        let num = p.ref_num(from, key)
+        if num != 0 && !seen.insert(num) { return }
+        let .Some(item) = p.get(from, key)? else { return }
+        if !(p.kind(item) is .Dict { .. }) { return }
+        let title = match p.get(item, "Title")? {
+            .Some(t) => pdf_text(p.bytes(t)),
+            .None => "",
+        }
+        let t = target_of(mut p, nav, item) catch { _ => Target {} }
+        out.push(OutlineItem { title, depth, page: t.page, x: t.x, y: t.y, uri: move t.uri })
+        walk_outline(mut p, nav, item, depth + 1, mut seen, mut out)?
+        from = item
+        key = "Next"
+    }
+}
+
+pub fn outline(mut p: Pdf) -> Vec<OutlineItem> fails { pdf.Error } {
+    let out: Vec<OutlineItem> = []
+    let .Some(root) = catalog(mut p)? else { return out }
+    let .Some(top) = p.get(root, "Outlines")? else { return out }
+    let nav = Nav.open(mut p)?
+    let seen: Set<u32> = Set.new()
+    walk_outline(mut p, nav, top, 0, mut seen, mut out)?
+    out
+}
+
+priv fn link_of(mut p: Pdf, nav: Nav, annot: pdf.ObjId) -> Option<Link> fails { pdf.Error } {
+    let .Some(a) = p.resolve(annot)? else { return .None }
+    if bare(p.name_of(a, "Subtype")?) != "Link" { return .None }
+    let .Some(rect) = p.get(a, "Rect")? else { return .None }
+    let r = p.nums(rect)?
+    if r.len() < 4 { return .None }
+    let t = target_of(mut p, nav, a) catch { _ => Target {} }
+    .Some(Link {
+        x0: std.num.min(r[0], r[2]),
+        y0: std.num.min(r[1], r[3]),
+        x1: std.num.max(r[0], r[2]),
+        y1: std.num.max(r[1], r[3]),
+        page: t.page,
+        x: t.x,
+        y: t.y,
+        uri: move t.uri,
+    })
+}
+
+pub fn page_links(mut p: Pdf, n: u64) -> Vec<Link> fails { pdf.Error } {
+    let out: Vec<Link> = []
+    if n >= p.pages.len() { return out }
+    let page = pdf.get_obj(p.data, mut p.doc, p.pages[n].obj_num)?
+    let .Some(annots) = p.get(page, "Annots")? else { return out }
+    let nav = Nav.open(mut p)?
+    for it in p.items(annots) {
+        let l: Option<Link> = link_of(mut p, nav, it) catch { _ => Option.None }
+        if l is .Some(v) { out.push(v.clone()) }
+    }
+    out
+}
+
+pub fn doc_id(mut p: Pdf) -> str fails { pdf.Error } {
+    let end = p.data.len()
+    while std.bytes.rfind(p.data[0..end], "/ID") is .Some(at) {
+        end = at
+        let i = at + 3
+        while i < p.data.len() && (p.data[i] == 32 || (p.data[i] >= 9 && p.data[i] <= 13)) { i += 1 }
+        if i >= p.data.len() || p.data[i] != '[' { continue }
+        let lex = pdf.Lexer.new(i, p.data.len())
+        let none: Vec<u8> = []
+        let got = try pdf.parse_value(p.data, none, .Main, mut lex, mut p.doc.arena, 0)
+        if got is .Ok(arr) {
+            let two = p.items(arr)
+            if two.len() == 2 {
+                let id = p.bytes(two[0])
+                if id.len() > 0 { return std.text.to_hex(id) }
+            }
+        }
+    }
+    ""
+}

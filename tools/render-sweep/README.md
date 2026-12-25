@@ -11,3 +11,12 @@ BOOKS=~/Documents/books python3 tools/render-sweep/sweep.py 0.1,0.5,0.9
 ```
 
 `sweep.py` renders pages at the given fractions of every PDF under `$BOOKS` with both renderers at 2x and prints, in aggregate, how many matched, what was skipped (images, fonts) and the worst pages by pixel difference. `fx.c` extracts fonts and images from a page as test fixtures.
+
+## Text
+
+```sh
+cc -O2 -w -I$MU/include tools/render-sweep/txt.c $MU/lib/libmupdf.a $MU/lib/libmupdf-third.a -lm -lc++ -o $SWEEP_DIR/txt
+BOOKS=~/Documents/books python3 tools/render-sweep/text_sweep.py 0.1,0.5,0.9
+```
+
+`text_sweep.py` extracts each sampled page's text with both engines and reports word and character similarity, pages with unmapped characters, and whether searching for words taken from the page finds as many hits as the reference text contains.

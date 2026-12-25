@@ -1,21 +1,23 @@
 namespace re
 
-fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
-    let args = std.os.args()
-    if args.len() < 4 {
-        std.sys.Stdio.eprintln("usage: re FILE PAGE ZOOM OUT.png")
-        return 2
+fn open_file(path: str) -> Option<Pdf> needs { std.sys.Host } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let opened = try Pdf.open(move data)
+    match opened {
+        .Ok(p) => .Some(p),
+        .Err(e) => {
+            std.sys.Stdio.eprintln(pdf.format_pdf_error(e))
+            .None
+        },
     }
-    let data = std.sys.Fs.read(args[0])?
+}
+
+fn render_cmd(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
+    if args.len() < 4 { return 2 }
     let page = (std.num.parse_u64(args[1]) ?? 1) - 1
     let zoom = std.num.parse_f64(args[2]) ?? 1.0
     let t0 = std.sys.Clock.now()
-    let p = try { Pdf.open(move data)? } catch {
-        e => {
-            std.sys.Stdio.eprintln(pdf.format_pdf_error(e))
-            return 3
-        },
-    }
+    let .Some(p) = open_file(args[0])? else { return 3 }
     let t1 = std.sys.Clock.now()
     let (img, st) = try { render_page(mut p, page, zoom)? } catch {
         e => {
@@ -29,6 +31,69 @@ fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
     std.sys.Fs.write(args[3], png)?
     std.sys.Stdio.write_out(line)?
     0
+}
+
+fn text_cmd(args: [str], query: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if args.len() < 2 { return 2 }
+    let page = (std.num.parse_u64(args[1]) ?? 1) - 1
+    let .Some(p) = open_file(args[0])? else { return 3 }
+    let t0 = std.sys.Clock.now()
+    let t = try { page_text(mut p, page)? } catch {
+        e => {
+            std.sys.Stdio.eprintln(pdf.format_pdf_error(e))
+            return 3
+        },
+    }
+    let t1 = std.sys.Clock.now()
+    if query == "" {
+        std.sys.Stdio.write_out(t.text())?
+    } else {
+        let hits = t.search(query)
+        let out = ""
+        let n: u64 = 0
+        for r in hits {
+            if r.x1 <= r.x0 { n += 1 } else { out.push("${r.x0} ${r.y0} ${r.x1} ${r.y1}\n") }
+        }
+        std.sys.Stdio.write_out("hits=$n extract_ms=${(t1 - t0) / 1_000_000}\n")?
+        std.sys.Stdio.write_out(out)?
+    }
+    0
+}
+
+fn nav_cmd(args: [str], links: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if args.len() < 1 { return 2 }
+    let .Some(p) = open_file(args[0])? else { return 3 }
+    let out = ""
+    if links {
+        let page = (std.num.parse_u64(if args.len() > 1 { args[1] } else { "1" }) ?? 1) - 1
+        let all = try page_links(mut p, page)
+        if all is .Ok(v) {
+            for l in v { out.push("${l.x0} ${l.y0} ${l.x1} ${l.y1} page=${l.page + 1} ${l.uri}\n") }
+        }
+    } else {
+        let id = try doc_id(mut p)
+        if id is .Ok(v) { out.push("id=$v\n") }
+        let all = try outline(mut p)
+        if all is .Ok(v) {
+            for o in v { out.push("${o.depth}\t${o.page + 1}\t${o.title}\n") }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: re [render] FILE PAGE ZOOM OUT.png | re text FILE PAGE | re search FILE PAGE QUERY | re outline FILE | re links FILE PAGE")
+        return 2
+    }
+    if args[0] == "text" { return text_cmd(args.view_of()[1..], "")? }
+    if args[0] == "search" && args.len() >= 4 { return text_cmd(args.view_of()[1..], args[3])? }
+    if args[0] == "outline" { return nav_cmd(args.view_of()[1..], false)? }
+    if args[0] == "links" { return nav_cmd(args.view_of()[1..], true)? }
+    if args[0] == "render" { return render_cmd(args.view_of()[1..])? }
+    render_cmd(args)?
 }
 
 pub fn main() -> u8 {

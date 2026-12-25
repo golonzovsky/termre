@@ -19,10 +19,48 @@ pub struct Font {
     matrix: [f64; 6]
     res: Option<pdf.ObjId>
     t1: Option<Type1>
+    uni: Vec<u32>
+    to_uni: Map<u32, Vec<u32>>
+    name: str
+    bold: bool
+    italic: bool
+    mono: bool
 }
 
 fn Font.empty() -> Font {
-    Font { loaded: .None, composite: false, units: 1000.0, gids: [], widths: [], cid_w: Map.new(), dw: 1.0, cid_gid: [], type3: false, procs: [], matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0], res: .None, t1: .None }
+    Font { loaded: .None, composite: false, units: 1000.0, gids: [], widths: [], cid_w: Map.new(), dw: 1.0, cid_gid: [], type3: false, procs: [], matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0], res: .None, t1: .None, uni: [], to_uni: Map.new(), name: "", bold: false, italic: false, mono: false }
+}
+
+/// Appends the text character code `code` stands for; U+FFFD when the font does not say.
+pub fn Font.codes(f: Font, code: u32, mut out: Vec<u32>) {
+    if f.to_uni.get_view(code) is .Some(v) {
+        for k in 0..v.len() { push_expanded(mut out, v[k]) }
+        return
+    }
+    let c = (code & 255).to_u64()
+    if !f.composite && c < f.uni.len() && f.uni[c] != 0 {
+        push_expanded(mut out, f.uni[c])
+        return
+    }
+    out.push(0xfffd)
+}
+
+/// What each code of a simple font reads as, from its encoding's glyph names.
+fn unicode_table(mut p: Pdf, base: [str], own: [str], diffs: [pdf.ObjId]) -> Vec<u32> fails { pdf.Error } {
+    let out: Vec<u32> = Vec.filled(256, 0)
+    for k in 0..256u64 {
+        let name = if base.len() == 256 { base[k] } else if own.len() == 256 { own[k] } else { "" }
+        if name != "" && name != ".notdef" { out[k] = glyph_unicode(name) }
+    }
+    let code: u64 = 0
+    for it in diffs {
+        let .Some(v) = p.resolve(it)? else { continue }
+        if p.kind(v) is .Name(_) {
+            if code < 256 { out[code] = glyph_unicode(bare(p.text(v))) }
+            code += 1
+        } else { code = p.num(v).to_u64() }
+    }
+    out
 }
 
 /// The glyph and the advance in text space for a character code.
@@ -145,6 +183,14 @@ fn load_simple(mut p: Pdf, f: pdf.ObjId, mut out: Font) needs { std.sys.Fs } fai
         let info = cff_info(c)
         if !info.ok { return }
         map_cff(mut p, mut out, info, names, diffs)?
+        let own: Vec<str> = []
+        if info.builtin.len() == 256 {
+            for k in 0..256u64 {
+                let g = info.builtin[k].to_u64()
+                own.push(if g != 0 && g < info.names.len() { info.names[g].clone() } else { "" })
+            }
+        }
+        out.uni = unicode_table(mut p, names, own, diffs)?
         out.units = cff_units(c)
         out.loaded = open_face(cff_as_otf(c, info.glyphs))
         return
@@ -171,6 +217,7 @@ fn load_simple(mut p: Pdf, f: pdf.ObjId, mut out: Font) needs { std.sys.Fs } fai
                         code += 1
                     } else { code = p.num(v).to_u64() }
                 }
+                out.uni = unicode_table(mut p, names, t.builtin, diffs)?
                 out.t1 = .Some(move t)
                 return
             }
@@ -194,6 +241,8 @@ fn load_simple(mut p: Pdf, f: pdf.ObjId, mut out: Font) needs { std.sys.Fs } fai
             code += 1
         } else { code = p.num(v).to_u64() }
     }
+    out.uni = Vec.filled(256, 0)
+    for k in 0..256u64 { out.uni[k] = glyph_unicode(en[k]) }
     for k in 0..256u64 {
         if out.gids[k] != 0 { continue }
         let u = glyph_unicode(en[k])
@@ -334,6 +383,7 @@ fn load_type3(mut p: Pdf, f: pdf.ObjId, mut out: Font) fails { pdf.Error } {
     let .Some(procs) = p.get(f, "CharProcs")? else { return }
     let .Some(e) = p.get(f, "Encoding")? else { return }
     let .Some(d) = p.get(e, "Differences")? else { return }
+    out.uni = Vec.filled(256, 0)
     let code: u64 = 0
     for it in p.items(d) {
         let .Some(v) = p.resolve(it)? else { continue }
@@ -341,6 +391,7 @@ fn load_type3(mut p: Pdf, f: pdf.ObjId, mut out: Font) fails { pdf.Error } {
             if code < 256 {
                 out.procs[code] = p.get(procs, bare(p.text(v)))?
                 out.gids[code] = 1
+                out.uni[code] = glyph_unicode(bare(p.text(v)))
             }
             code += 1
         } else { code = p.num(v).to_u64() }
@@ -361,6 +412,28 @@ pub fn load_font(mut p: Pdf, f: pdf.ObjId) -> Font needs { std.sys.Fs } fails { 
         load_type3(mut p, f, mut out)?
     } else {
         load_simple(mut p, f, mut out)?
+    }
+    let full = bare(p.name_of(f, "BaseFont")?)
+    out.name = if full.len() > 7 && full.byte(6) == 43 { full[7..full.len()].clone() } else { full }
+    let flags: u64 = 0
+    let holder: Option<pdf.ObjId> = .Some(f)
+    if out.composite {
+        if p.get(f, "DescendantFonts")? is .Some(ds) {
+            let all = p.items(ds)
+            if all.len() > 0 { holder = p.resolve(all[0])? }
+        }
+    }
+    if holder is .Some(h) {
+        if p.get(h, "FontDescriptor")? is .Some(fd) { flags = p.num_of(fd, "Flags", 0.0)?.to_u64() }
+    }
+    out.bold = out.name.contains("Bold") || out.name.contains("Black") || out.name.contains("Heavy") || (flags & 262144) != 0
+    out.italic = out.name.contains("Italic") || out.name.contains("Oblique") || (flags & 64) != 0
+    out.mono = out.name.contains("Mono") || out.name.contains("Courier") || out.name.contains("Consolas") || (flags & 1) != 0
+    if p.get(f, "ToUnicode")? is .Some(tu) {
+        if p.kind(tu) is .Stream { .. } {
+            let body = try p.stream(tu)
+            if body is .Ok(b) { out.to_uni = parse_to_unicode(b) }
+        }
     }
     out
 }

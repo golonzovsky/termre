@@ -57,6 +57,10 @@ pub struct Interp {
     outline: ot.Outline
     stats: Stats
     depth: u64
+    draw: bool
+    capture: bool
+    chars: Vec<Ch>
+    cps: Vec<u32>
 }
 
 const ID6: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -179,6 +183,10 @@ pub fn Interp.new(w: i32, h: i32) -> Interp {
         outline: ot.Outline.new(),
         stats: Stats {},
         depth: 0,
+        draw: true,
+        capture: false,
+        chars: [],
+        cps: [],
     }
 }
 
@@ -195,7 +203,9 @@ fn Interp.stroke_paint(it: Interp, color: gfx.Color, width: f32) -> gfx.Paint {
     p
 }
 
-fn Interp.paint(mut it: Interp, fill: bool, stroke: bool, even_odd: bool) {
+fn Interp.paint(mut it: Interp, fill0: bool, stroke0: bool, even_odd: bool) {
+    let fill = fill0 && it.draw
+    let stroke = stroke0 && it.draw
     if fill {
         it.path.set_even_odd(even_odd)
         if it.gs.fill_pat >= 0 {
@@ -294,6 +304,23 @@ fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails {
             i += 1
         }
         let (gid, w) = it.fonts[fi].lookup(code)
+        if it.capture {
+            // The glyph's own advance, as mupdf measures: character and word spacing then show up as gaps.
+            let step = w * fs * it.gs.th
+            let m = it.canvas.matrix().concat(css6(it.tm))
+            let o = m.map(gfx.Point { x: 0.0, y: it.gs.rise.to_f32() })
+            let a = m.map_vector(gfx.Point { x: step.to_f32(), y: 0.0 })
+            let up = m.map_vector(gfx.Point { x: 0.0, y: fs.to_f32() })
+            let size = std.f32.sqrt(up.x * up.x + up.y * up.y)
+            it.cps.clear()
+            it.fonts[fi].codes(code, mut it.cps)
+            let n = it.cps.len().to_f32()
+            for k in 0..it.cps.len() {
+                let t0 = k.to_f32() / n
+                let t1 = (k + 1).to_f32() / n
+                it.chars.push(Ch { u: it.cps[k], x0: o.x + a.x * t0, y0: o.y + a.y * t0, x1: o.x + a.x * t1, y1: o.y + a.y * t1, size, font: fi.to_u32() })
+            }
+        }
         if it.fonts[fi].type3 {
             if it.fonts[fi].procs[(code & 255).to_u64()] is .Some(proc) {
                 if it.depth < 8 {
@@ -316,7 +343,7 @@ fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails {
                     it.stats.glyphs += 1
                 }
             }
-        } else if it.gs.tr != 3 && it.gs.tr != 7 {
+        } else if it.draw && it.gs.tr != 3 && it.gs.tr != 7 {
             match it.glyph_path(fi, gid) {
                 .Some(gi) => {
                     it.stats.glyphs += 1
@@ -350,6 +377,7 @@ fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
     let .Some(xs) = p.get(r, "XObject")? else { return }
     let .Some(x) = p.get(xs, name)? else { return }
     if !p.name_of(x, "Subtype")?.contains("Form") {
+        if !it.draw { return }
         let num = p.ref_num(xs, name)
         if num != 0 {
             if it.image_ids.lookup(num) is .Some(img) {
@@ -436,7 +464,7 @@ fn Interp.pattern(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
 }
 
 fn Interp.blit(mut it: Interp, img: gfx.Image) {
-    if img.is_none() { return }
+    if img.is_none() || !it.draw { return }
     let w = img.w.to_f32()
     let h = img.h.to_f32()
     let r = gfx.Rect.xywh(0.0, 0.0, w, h)
@@ -719,7 +747,7 @@ fn Interp.exec(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, op: str, args
             }
         }
     } else if op == "Do" { it.xobject(mut p, res, name_arg(args, 0))?
-    } else if op == "sh" { it.shading(mut p, res, name_arg(args, 0))? }
+    } else if op == "sh" && it.draw { it.shading(mut p, res, name_arg(args, 0))? }
 }
 
 pub fn Interp.run(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, d: [u8]) needs { std.sys.Fs } fails { pdf.Error } {
@@ -823,4 +851,28 @@ pub fn render_page(mut p: Pdf, n: u64, zoom: f64) -> (image.Image, Stats) needs 
     it.annots(mut p, page)?
     let px = it.canvas.pixels(0, 0, w, h)
     (image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }, it.stats)
+}
+
+/// The text of page `n`, in points with the origin at the page's top left.
+pub fn page_text(mut p: Pdf, n: u64) -> TextPage needs { std.sys.Fs } fails { pdf.Error } {
+    let page = p.page(n)?
+    let it = Interp.new(1, 1)
+    it.draw = false
+    it.capture = true
+    let turn = ((page.rotate % 360) + 360) % 360
+    let w0 = page.x1 - page.x0
+    let h0 = page.y1 - page.y0
+    let base: [f64; 6] = [1.0, 0.0, 0.0, -1.0, -page.x0, page.y1]
+    if turn == 90 { base = mul6(base, [0.0, 1.0, -1.0, 0.0, h0, 0.0]) }
+    else if turn == 180 { base = mul6(base, [-1.0, 0.0, 0.0, -1.0, w0, h0]) }
+    else if turn == 270 { base = mul6(base, [0.0, -1.0, 1.0, 0.0, 0.0, w0]) }
+    it.canvas.set_matrix(css6(base))
+    let body = p.contents(page)?
+    it.run(mut p, page.res, body)?
+    let t = build_lines(it.chars)
+    for f in it.fonts {
+        t.styles.push(Style { bold: f.bold, italic: f.italic, mono: f.mono })
+        t.names.push(f.name.clone())
+    }
+    t
 }

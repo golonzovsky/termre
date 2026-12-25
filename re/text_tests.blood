@@ -1,0 +1,63 @@
+namespace re
+
+fn chars_of(s: str, x: f32, y: f32) -> Vec<Ch> {
+    let out: Vec<Ch> = []
+    let at = x
+    for c in s.chars() {
+        out.push(Ch { u: c, x0: at, y0: y, x1: at + 5.0, y1: y, size: 10.0, font: 0 })
+        at += if c == 32 { 5.0 } else { 5.0 }
+    }
+    out
+}
+
+fn two_lines() -> TextPage {
+    let g = chars_of("Parallel program-", 10.0, 100.0)
+    for c in chars_of("ming is hard", 10.0, 112.0) { g.push(c) }
+    build_lines(g)
+}
+
+test "lines break on a new baseline" {
+    let t = two_lines()
+    assert t.lines.len() == 2
+    assert t.text() == "Parallel program-\nming is hard\n"
+}
+
+test "a gap becomes a space and an overlap does not" {
+    let g = chars_of("ab", 0.0, 50.0)
+    for c in chars_of("cd", 13.0, 50.0) { g.push(c) }
+    for c in chars_of("ef", 23.0, 50.0) { g.push(c) }
+    assert build_lines(g).text() == "ab cdef\n"
+}
+
+test "search folds case and joins a hyphenated word" {
+    let t = two_lines()
+    let hits = t.search("PROGRAMMING")
+    let ends: u64 = 0
+    let boxes: u64 = 0
+    for r in hits { if r.x1 <= r.x0 { ends += 1 } else { boxes += 1 } }
+    assert ends == 1
+    assert boxes == 2
+    assert t.search("parallel program").len() == 2
+    assert t.search("absent").len() == 0
+    assert t.search("").len() == 0
+}
+
+test "selection returns text and one box per line" {
+    let t = two_lines()
+    let (s, r) = t.select(57.0, 98.0, 28.0, 110.0)
+    assert s == "program-\nming"
+    assert r.len() == 2
+    let b = t.bounds()
+    assert b.x0 == 10.0 && b.y1 > 112.0
+}
+
+test "ToUnicode maps chars and ranges" {
+    let cmap = "1 beginbfchar <01> <00660069> endbfchar 2 beginbfrange <10> <12> <0041> <20> <21> [<0058> <D83DDE00>] endbfrange"
+    let m = parse_to_unicode(cmap)
+    assert m.get_cloned(1) == .Some([102, 105])
+    assert m.get_cloned(0x11) == .Some([66])
+    assert m.get_cloned(0x21) == .Some([0x1f600])
+    let out: Vec<u32> = []
+    push_expanded(mut out, 0xfb03)
+    assert out == [102, 102, 105]
+}
