@@ -100,10 +100,14 @@ fn bench_cmd(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError }
         let t0 = std.sys.Clock.now()
         for i in 0..count {
             let n = std.num.min(first + i, p.pages.len() - 1)
+            if p.crowded() {
+                let again = try p.reopen()
+                if again is .Ok(_) { cache = Cache.new() }
+            }
             let got = try render_page(mut p, mut cache, n, zoom)
-            if got is .Ok(shot) { sum += (shot.px[shot.px.len() / 2] & 255).to_u64() }
+            if got is .Ok(shot) { sum += (shot.row(shot.h.to_u64() / 2)[shot.w.to_u64() / 2] & 255).to_u64() }
         }
-        std.sys.Stdio.eprintln("pass $pass: ${(std.sys.Clock.now() - t0) / 1_000_000} ms for $count pages")
+        std.sys.Stdio.eprintln("pass $pass: ${(std.sys.Clock.now() - t0) / 1_000_000} ms for $count pages; fonts ${cache.fonts.len()} glyph paths ${cache.glyph_paths.len()} image px ${cache.image_px} arena items ${p.doc.arena.items().len()} entries ${p.doc.arena.entries().len()} pool ${p.doc.arena.pool().len()} objstm ${p.doc.objstm_pool.len()}")
     }
     std.sys.Stdio.write_out("$sum\n")?
     0

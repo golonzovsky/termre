@@ -1,0 +1,87 @@
+namespace re
+
+/// A PDF of one page, `w` by `h` points, that draws `content`.
+priv fn page_pdf(w: str, h: str, content: str) -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Contents 4 0 R >>",
+        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    ]
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let at: Vec<u64> = []
+    for i in 0..objs.len() {
+        at.push(out.len())
+        out.push_str("${i + 1} 0 obj\n${objs[i]}\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ${objs.len() + 1}\n0000000000 65535 f \n")
+    for a in at {
+        let n = "$a"
+        for _ in n.len()..10 { out.push_str("0") }
+        out.push_str("$n 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${objs.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Small shapes all over a page of 200.25 by 300.25 points, inside a clip the size of the page. Lengths are quarter
+/// points, so that every number stays exact at a zoom of 1.5 and no shape is larger than the margin drawn around a part.
+priv fn dotted_page() -> str {
+    let s = "0.25 0 0 0.25 0 0 cm\n0 0 801 1201 re W n\n0.2 0.4 0.6 rg\n0.6 0.1 0.1 RG\n"
+    for j in 0..44u64 {
+        for i in 0..34u64 {
+            let x = 5 + i * 23
+            let y = 7 + j * 27
+            let kind = (i + j * 3) % 4
+            if kind == 0 { s.push("$x $y m ${x + 17} ${y + 3} l ${x + 6} ${y + 15} l f\n") }
+            else if kind == 1 { s.push("${x + 8} $y m ${x + 19} ${y + 4} ${x + 14} ${y + 16} ${x + 8} ${y + 16} c ${x - 2} ${y + 16} ${x + 1} $y ${x + 8} $y c f\n") }
+            else if kind == 2 { s.push("3 w $x ${y + 2} m ${x + 13} ${y + 11} l S\n") }
+            else { s.push("1 w ${x + 2} ${y + 14} m ${x + 15} ${y + 1} l S\n") }
+        }
+    }
+    s.push("q 101 203 302 158 re W n 0.9 0.6 0.1 rg 90 190 330 180 re f Q\n")
+    s
+}
+
+test "a part of a page has the pixels of the whole page" {
+    provide { std.sys.Host } {
+        let p = Pdf.open(page_pdf("200.25", "300.25", dotted_page()))?
+        let cache = Cache.new()
+        let whole = render_page(mut p, mut cache, 0, 1.5)?
+        assert whole.w == 301 && whole.h == 451
+        let inked: u64 = 0
+        for j in 0..451u64 {
+            for v in whole.row(j) { if v != 0xFFFFFFFF { inked += 1 } }
+        }
+        assert inked > 20_000
+        for (x, y, w, h) in [(37u64, 41u64, 120u64, 90u64), (0, 0, 64, 64), (150, 200, 151, 251), (98, 100, 7, 300)] {
+            let part = render_region(mut p, mut cache, 0, 1.5, x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32())?
+            assert part.w.to_u64() == w && part.h.to_u64() == h
+            let off: u64 = 0
+            for j in 0..h {
+                let got = part.row(j)
+                let want = whole.row(j + y)
+                for i in 0..w { if got[i] != want[i + x] { off += 1 } }
+            }
+            assert off == 0
+        }
+    }
+}
+
+test "a clip that ends inside a pixel keeps the whole pixel" {
+    provide { std.sys.Host } {
+        let p = Pdf.open(page_pdf("20", "20", "2.25 2.25 10.5 10.5 re W n 0 0 0 rg 0 0 20 20 re f"))?
+        let cache = Cache.new()
+        let shot = render_page(mut p, mut cache, 0, 1.0)?
+        assert shot.w == 20 && shot.h == 20
+        for j in 0..20u64 {
+            let row = shot.row(j)
+            for i in 0..20u64 {
+                let inside = i >= 2 && i < 13 && j >= 7 && j < 18
+                assert row[i] == (if inside { 0xFF000000u32 } else { 0xFFFFFFFFu32 })
+            }
+        }
+    }
+}

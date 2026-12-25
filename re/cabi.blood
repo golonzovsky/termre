@@ -7,6 +7,16 @@ priv struct Open {
     priv text: TextPage = TextPage { lines: [], styles: [], names: [], marks: [], w: 0.0, h: 0.0 }
 }
 
+/// Starts the parser and the cache over when the parser is near its limit; what they held is rebuilt as pages need it.
+fn Open.refresh(mut state: Open) {
+    if !state.doc.crowded() { return }
+    let again = try state.doc.reopen()
+    if again is .Ok(_) {
+        state.cache = Cache.new()
+        state.text_of = -1
+    }
+}
+
 /// Makes `state.text` the text of `page`; false if it cannot be read.
 fn Open.read(mut state: Open, page: u32) -> bool needs { std.sys.Fs } {
     if page.to_u64() >= state.doc.pages.len() { return false }
@@ -22,14 +32,16 @@ fn Open.read(mut state: Open, page: u32) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn put_rgb(px: [u32], mut out: [u8]) {
-    if out.len() < px.len() * 3 { return }
+fn put_rgb(s: Shot, mut out: [u8]) {
+    if out.len() < s.w.to_u64() * s.h.to_u64() * 3 { return }
     let at: u64 = 0
-    for v in px {
-        out[at] = (v & 255).to_u8()
-        out[at + 1] = ((v >> 8) & 255).to_u8()
-        out[at + 2] = ((v >> 16) & 255).to_u8()
-        at += 3
+    for j in 0..s.h.to_u64() {
+        for v in s.row(j) {
+            out[at] = (v & 255).to_u8()
+            out[at + 1] = ((v >> 8) & 255).to_u8()
+            out[at + 2] = ((v >> 16) & 255).to_u8()
+            at += 3
+        }
     }
 }
 
@@ -95,6 +107,7 @@ pub fn c_close(handle: u64) {
 pub fn c_page_count(handle: u64) -> i32 {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return -1 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     state.doc.pages.len().to_i32()
 }
 
@@ -103,6 +116,7 @@ pub fn c_page_count(handle: u64) -> i32 {
 pub fn c_page_size(handle: u64, page: u32, mut out: [f32]) -> bool {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return false }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     if page.to_u64() >= state.doc.pages.len() || out.len() < 2 { return false }
     let got = try state.doc.page(page.to_u64())
     let .Ok(pg) = got else { return false }
@@ -120,15 +134,16 @@ pub fn c_page_size(handle: u64, page: u32, mut out: [f32]) -> bool {
 pub fn c_render(handle: u64, page: u32, zoom: f32, mut out: [u8], mut dims: [i32]) -> i64 {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     if page.to_u64() >= state.doc.pages.len() || dims.len() < 2 { return 0 }
     provide { std.sys.Host } {
         let got = try render_page(mut state.doc, mut state.cache, page.to_u64(), zoom.to_f64())
         let .Ok(shot) = got else { return 0 }
         dims[0] = shot.w.to_i32()
         dims[1] = shot.h.to_i32()
-        let n = shot.px.len()
+        let n = shot.w.to_u64() * shot.h.to_u64()
         if out.len() < n * 3 { return -(n * 3).to_i64() }
-        put_rgb(shot.px, mut out)
+        put_rgb(shot, mut out)
         (n * 3).to_i64()
     }
 }
@@ -142,12 +157,13 @@ pub fn c_render_region(handle: u64, page: u32, zoom: f32, x: i32, y: i32, w: i32
     if out.len() < n * 3 { return -(n * 3).to_i64() }
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     if page.to_u64() >= state.doc.pages.len() { return 0 }
     provide { std.sys.Host } {
         let got = try render_region(mut state.doc, mut state.cache, page.to_u64(), zoom.to_f64(), x, y, w, h)
         let .Ok(shot) = got else { return 0 }
-        if shot.px.len() != n { return 0 }
-        put_rgb(shot.px, mut out)
+        if shot.w.to_u64() * shot.h.to_u64() != n { return 0 }
+        put_rgb(shot, mut out)
         (n * 3).to_i64()
     }
 }
@@ -158,6 +174,7 @@ pub fn c_render_region(handle: u64, page: u32, zoom: f32, x: i32, y: i32, w: i32
 pub fn c_search(handle: u64, page: u32, needle: [u8], mut quads: [f32]) -> i32 {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     provide { std.sys.Host } {
         if !state.read(page) { return 0 }
         put_rects(state.text.search(std.text.from_utf8_slice(needle) ?? ""), mut quads)
@@ -169,6 +186,7 @@ pub fn c_search(handle: u64, page: u32, needle: [u8], mut quads: [f32]) -> i32 {
 pub fn c_line_at(handle: u64, page: u32, x: f32, y: f32, mut out: [u8]) -> i64 {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     provide { std.sys.Host } {
         if !state.read(page) { return 0 }
         put_text(state.text.line_at(x, y, 24.0), mut out)
@@ -181,6 +199,7 @@ pub fn c_select(handle: u64, page: u32, ax: f32, ay: f32, bx: f32, by: f32, mut 
     if count.len() > 0 { count[0] = 0 }
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     provide { std.sys.Host } {
         if !state.read(page) { return 0 }
         let (s, rects) = state.text.select(ax, ay, bx, by)
@@ -195,6 +214,7 @@ pub fn c_select(handle: u64, page: u32, ax: f32, ay: f32, bx: f32, by: f32, mut 
 pub fn c_text_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return false }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     if out.len() < 4 { return false }
     let have = provide { std.sys.Host } { state.read(page) }
     if !have { return false }
@@ -217,6 +237,7 @@ pub fn c_text_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
 pub fn c_content_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return false }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     if out.len() < 4 || page.to_u64() >= state.doc.pages.len() { return false }
     provide { std.sys.Host } {
         let got = try render_page(mut state.doc, mut state.cache, page.to_u64(), 1.0)
@@ -228,8 +249,9 @@ pub fn c_content_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
         let x1: u64 = 0
         let y1: u64 = 0
         for y in 0..h {
+            let row = shot.row(y)
             for x in 0..w {
-                let v = shot.px[y * w + x]
+                let v = row[x]
                 if (v & 255) < 250 || ((v >> 8) & 255) < 250 || ((v >> 16) & 255) < 250 {
                     if x < x0 { x0 = x }
                     if x + 1 > x1 { x1 = x + 1 }
@@ -252,6 +274,7 @@ pub fn c_content_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
 pub fn c_doc_id(handle: u64, mut out: [u8]) -> i64 {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     let got = try doc_id(mut state.doc)
     match got {
         .Ok(id) => put_text(id, mut out),
@@ -265,6 +288,7 @@ pub fn c_doc_id(handle: u64, mut out: [u8]) -> i64 {
 pub fn c_outline(handle: u64, mut out: [u8]) -> i64 {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     let got = try outline(mut state.doc)
     let .Ok(items) = got else { return 0 }
     let s = ""
@@ -281,6 +305,7 @@ pub fn c_outline(handle: u64, mut out: [u8]) -> i64 {
 pub fn c_links(handle: u64, page: u32, mut out: [u8]) -> i64 {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     if page.to_u64() >= state.doc.pages.len() { return 0 }
     let here = try state.doc.page(page.to_u64())
     let .Ok(pg) = here else { return 0 }
@@ -301,6 +326,7 @@ pub fn c_links(handle: u64, page: u32, mut out: [u8]) -> i64 {
 pub fn c_extract_page(handle: u64, page: u32, scale: f32, black: u32, white: u32, dir: [u8], mut images: [u32], mut out: [u8]) -> i64 {
     let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
     defer { std.hot.box_put<Open>(handle, move state) }
+    state.refresh()
     if page.to_u64() >= state.doc.pages.len() || images.len() < 1 { return 0 }
     let events = std.bytes.Bytes.new()
     provide { std.sys.Host } {

@@ -53,6 +53,11 @@ pub fn Cache.new() -> Cache {
 
 /// Lets go of decoded pictures once they add up to more than about a hundred megabytes.
 fn Cache.trim(mut c: Cache) {
+    // A book that embeds its fonts anew on every page would otherwise keep them all.
+    if c.fonts.len() > 400 {
+        c = Cache.new()
+        return
+    }
     if c.image_px > 24_000_000 {
         c.store.drop_images()
         c.image_ids = Map.new()
@@ -234,6 +239,20 @@ fn Interp.stroke_paint(it: Interp, color: gfx.Color, width: f32) -> gfx.Paint {
     p
 }
 
+/// Clips to `r` with its edges moved out to whole pixels, as mupdf does, so that a clip never softens what is drawn
+/// inside it; false if the matrix turns `r` into something that is not a rectangle.
+fn Interp.clip_box(mut it: Interp, r: gfx.Rect) -> bool {
+    let m = it.canvas.matrix()
+    if !m.keeps_rects() { return false }
+    let d = m.map_rect(r)
+    let l = std.f32.floor(d.l + 0.05)
+    let t = std.f32.floor(d.t + 0.05)
+    it.canvas.set_matrix(gfx.IDENTITY)
+    it.canvas.clip_rect(gfx.Rect { l, t, r: std.num.max(l, std.f32.ceil(d.r - 0.05)), b: std.num.max(t, std.f32.ceil(d.b - 0.05)) }, false, false)
+    it.canvas.set_matrix(m)
+    true
+}
+
 fn Interp.paint(mut it: Interp, fill0: bool, stroke0: bool, even_odd: bool) {
     let fill = fill0 && it.draw
     let stroke = stroke0 && it.draw
@@ -260,7 +279,11 @@ fn Interp.paint(mut it: Interp, fill0: bool, stroke0: bool, even_odd: bool) {
     }
     if it.clip != 0 {
         it.path.set_even_odd(it.clip == 2)
-        it.canvas.clip_path(it.path, false, true)
+        let boxed = match gfx.as_rect(it.path) {
+            .Some(k) => it.clip_box(k.rect),
+            .None => false,
+        }
+        if !boxed { it.canvas.clip_path(it.path, false, true) }
         it.clip = 0
     }
     it.path.clear()
@@ -498,7 +521,7 @@ fn Interp.form(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId)
         let v = p.nums(b)?
         if v.len() == 4 {
             let r0 = gfx.Rect.xywh(v[0].to_f32(), v[1].to_f32(), (v[2] - v[0]).to_f32(), (v[3] - v[1]).to_f32())
-            it.canvas.clip_rect(r0, false, true)
+            if !it.clip_box(r0) { it.canvas.clip_rect(r0, false, true) }
         }
     }
     it.depth += 1
@@ -641,7 +664,7 @@ fn Interp.inline_image(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, args:
         it.stats.images += 1
         return
     }
-    px = if mask { mask_rgba(w, h, inv, data, it.gs.fill) } else { samples_rgba(cs, w, h, bpc, inv, data) }
+    px = if mask { mask_rgba(w, h, inv, data, it.gs.fill) } else { samples_rgba(cs, w, h, bpc, inv, data, 1).px }
     let img = it.cache.store.image(w.to_i32(), h.to_i32(), false, px)
     it.blit(img)
     it.cache.store.free_image(img)
@@ -907,22 +930,33 @@ fn Interp.annots(mut it: Interp, mut p: Pdf, page: Page) needs { std.sys.Fs } fa
     }
 }
 
-/// A drawn page: one word per pixel, red in the low byte, every pixel opaque.
+/// A drawn page: one word per pixel, red in the low byte, every pixel opaque. `px` has `margin` more pixels on every
+/// side than the `w` by `h` that make the picture; read it through `row`.
 pub struct Shot {
     w: u32
     h: u32
     px: Vec<u32>
     stats: Stats
+    margin: u32 = 0
+}
+
+/// Row `j` of the picture, counted from the top.
+pub fn Shot.row(s: Shot, j: u64) -> [u32] {
+    let m = s.margin.to_u64()
+    let at = (j + m) * (s.w.to_u64() + 2 * m) + m
+    s.px.view_of()[at..(at + s.w.to_u64())]
 }
 
 /// The pixels as red, green, blue, alpha bytes.
 pub fn Shot.image(s: Shot) -> image.Image {
-    let out: Vec<u8> = Vec.with_capacity(s.px.len() * 4)
-    for v in s.px {
-        out.push((v & 255).to_u8())
-        out.push(((v >> 8) & 255).to_u8())
-        out.push(((v >> 16) & 255).to_u8())
-        out.push(255)
+    let out: Vec<u8> = Vec.with_capacity(s.w.to_u64() * s.h.to_u64() * 4)
+    for j in 0..s.h.to_u64() {
+        for v in s.row(j) {
+            out.push((v & 255).to_u8())
+            out.push(((v >> 8) & 255).to_u8())
+            out.push(((v >> 16) & 255).to_u8())
+            out.push(255)
+        }
     }
     image.Image { w: s.w, h: s.h, pixels: out }
 }
@@ -930,6 +964,10 @@ pub fn Shot.image(s: Shot) -> image.Image {
 pub fn render_page(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64) -> Shot needs { std.sys.Fs } fails { pdf.Error } {
     render_region(mut p, mut cache, n, zoom, 0, 0, 0, 0)?
 }
+
+/// How many pixels are drawn past each side of what is asked for and then left out. A shape that crosses the edge of
+/// the canvas gets different edges there than the same shape drawn whole, so a part of a page would not match the page.
+const MARGIN: i32 = 8
 
 /// Page `n` at `zoom`, or the `w` by `h` pixels of it whose top left is at `x`, `y`; a `w` of 0 means the whole page.
 pub fn render_region(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64, x: i32, y: i32, w: i32, h: i32) -> Shot needs { std.sys.Fs } fails { pdf.Error } {
@@ -942,9 +980,13 @@ pub fn render_region(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64, x: i32, y:
     else if turn == 180 { base = mul6(base, [-1.0, 0.0, 0.0, -1.0, w0, h0]) }
     else if turn == 270 { base = mul6(base, [0.0, -1.0, 1.0, 0.0, 0.0, w0]) }
     let sideways = turn == 90 || turn == 270
-    let cw = if w > 0 { w } else { std.f64.ceil((if sideways { h0 } else { w0 }) - 0.001).to_i32() }
-    let ch = if w > 0 { h } else { std.f64.ceil((if sideways { w0 } else { h0 }) - 0.001).to_i32() }
-    if w > 0 { base = mul6(base, [1.0, 0.0, 0.0, 1.0, -x.to_f64(), -y.to_f64()]) }
+    let ow = if w > 0 { w } else { std.f64.ceil((if sideways { h0 } else { w0 }) - 0.001).to_i32() }
+    let oh = if w > 0 { h } else { std.f64.ceil((if sideways { w0 } else { h0 }) - 0.001).to_i32() }
+    let ox = if w > 0 { x } else { 0 }
+    let oy = if w > 0 { y } else { 0 }
+    let cw = ow + 2 * MARGIN
+    let ch = oh + 2 * MARGIN
+    base = mul6(base, [1.0, 0.0, 0.0, 1.0, (MARGIN - ox).to_f64(), (MARGIN - oy).to_f64()])
     let it = Interp.new(cw, ch)
     std.mem.swap(mut cache, mut it.cache)
     it.canvas.swap_cache(mut it.cache.glyphs)
@@ -962,7 +1004,7 @@ pub fn render_region(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64, x: i32, y:
         it.canvas.restore(it.cache.store)
     }
     it.annots(mut p, page)?
-    Shot { w: cw.to_u32(), h: ch.to_u32(), px: it.canvas.take_words(), stats: it.stats }
+    Shot { w: ow.to_u32(), h: oh.to_u32(), px: it.canvas.take_words(), stats: it.stats, margin: MARGIN.to_u32() }
 }
 
 /// The text of page `n`, in points with the origin at the page's top left.

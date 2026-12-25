@@ -112,68 +112,86 @@ fn push_cmyk(mut out: Vec<u8>, c: u32, m: u32, y: u32, k: u32) {
     out.push(255)
 }
 
-pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8]) -> Vec<u8> {
+/// One pixel's colour, packed as blue, green, red from the top byte down to red in the low one.
+fn rgb_of(cs: Cs, comp: [u32], invert: bool) -> u32 {
+    if cs.kind == 0 || cs.kind == 5 {
+        let g = if invert { 255 - comp[0] } else { comp[0] }
+        return g | g << 8 | g << 16
+    }
+    if cs.kind == 1 { return comp[0] | comp[1] << 8 | comp[2] << 16 }
+    if cs.kind == 2 {
+        let k = comp[3]
+        return (255 - std.num.min(255u32, comp[0] + k)) | (255 - std.num.min(255u32, comp[1] + k)) << 8 | (255 - std.num.min(255u32, comp[2] + k)) << 16
+    }
+    if cs.kind == 3 {
+        let i = comp[0].to_u64()
+        let l = cs.lookup.view_of()
+        if cs.base == 1 { return at_or(l, i * 3) | at_or(l, i * 3 + 1) << 8 | at_or(l, i * 3 + 2) << 16 }
+        if cs.base == 2 {
+            let k = at_or(l, i * 4 + 3)
+            return (255 - std.num.min(255u32, at_or(l, i * 4) + k)) | (255 - std.num.min(255u32, at_or(l, i * 4 + 1) + k)) << 8 | (255 - std.num.min(255u32, at_or(l, i * 4 + 2) + k)) << 16
+        }
+        let g = at_or(l, i)
+        return g | g << 8 | g << 16
+    }
+    let m: u32 = 0
+    for c in 0..cs.n { if comp[c] > m { m = comp[c] } }
+    let g = 255 - m
+    g | g << 8 | g << 16
+}
+
+/// Samples as red, green, blue, alpha bytes, averaged over `f` by `f` blocks when `f` is more than 1.
+pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8], f: u64) -> Pix {
     let n = cs.n
-    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let ow = if f > 1 { w / f } else { w }
+    let oh = if f > 1 { h / f } else { h }
+    if ow == 0 || oh == 0 { return samples_rgba(cs, w, h, bpc, invert, d, 1) }
+    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
     let row = (w * n * bpc + 7) / 8
     let comp: Vec<u32> = Vec.filled(n, 0)
     let top: u32 = if bpc < 8 { (1u32 << bpc.to_u32()) - 1 } else { 255 }
-    for y in 0..h {
-        let base = y * row
-        for x in 0..w {
-            for c in 0..n {
-                let i = x * n + c
-                if bpc == 8 { comp[c] = at_or(d, base + i) }
-                else if bpc == 16 { comp[c] = at_or(d, base + i * 2) }
-                else {
-                    let bit = i * bpc
-                    let sh = (8 - bpc - (bit % 8)).to_u32()
-                    let raw = (at_or(d, base + bit / 8) >> sh) & top
-                    comp[c] = if cs.kind == 3 { raw } else { raw * 255 / top }
+    let sums: Vec<u32> = Vec.filled(if f > 1 { ow * 3 } else { 0 }, 0)
+    let full = (f * f).to_u32()
+    let step = if bpc == 16 { 2u64 } else { 1u64 }
+    for oy in 0..oh {
+        if f > 1 { for k in 0..(ow * 3) { sums[k] = 0 } }
+        for y in (oy * f)..(oy * f + f) {
+            let base = y * row
+            for x in 0..(ow * f) {
+                for c in 0..n {
+                    let i = x * n + c
+                    if bpc >= 8 { comp[c] = at_or(d, base + i * step) }
+                    else {
+                        let bit = i * bpc
+                        let sh = (8 - bpc - (bit % 8)).to_u32()
+                        let raw = (at_or(d, base + bit / 8) >> sh) & top
+                        comp[c] = if cs.kind == 3 { raw } else { raw * 255 / top }
+                    }
+                }
+                let v = rgb_of(cs, comp, invert)
+                if f > 1 {
+                    let k = (x / f) * 3
+                    sums[k] += v & 255
+                    sums[k + 1] += (v >> 8) & 255
+                    sums[k + 2] += (v >> 16) & 255
+                } else {
+                    out.push((v & 255).to_u8())
+                    out.push(((v >> 8) & 255).to_u8())
+                    out.push(((v >> 16) & 255).to_u8())
+                    out.push(255)
                 }
             }
-            if cs.kind == 0 || cs.kind == 5 {
-                let g = (if invert { 255 - comp[0] } else { comp[0] }).to_u8()
-                out.push(g)
-                out.push(g)
-                out.push(g)
-                out.push(255)
-            } else if cs.kind == 1 {
-                out.push(comp[0].to_u8())
-                out.push(comp[1].to_u8())
-                out.push(comp[2].to_u8())
-                out.push(255)
-            } else if cs.kind == 2 {
-                push_cmyk(mut out, comp[0], comp[1], comp[2], comp[3])
-            } else if cs.kind == 3 {
-                let i = comp[0].to_u64()
-                let l = cs.lookup.view_of()
-                if cs.base == 1 {
-                    out.push(at_or(l, i * 3).to_u8())
-                    out.push(at_or(l, i * 3 + 1).to_u8())
-                    out.push(at_or(l, i * 3 + 2).to_u8())
-                    out.push(255)
-                } else if cs.base == 2 {
-                    push_cmyk(mut out, at_or(l, i * 4), at_or(l, i * 4 + 1), at_or(l, i * 4 + 2), at_or(l, i * 4 + 3))
-                } else {
-                    let g = at_or(l, i).to_u8()
-                    out.push(g)
-                    out.push(g)
-                    out.push(g)
-                    out.push(255)
-                }
-            } else {
-                let m: u32 = 0
-                for c in 0..n { if comp[c] > m { m = comp[c] } }
-                let g = (255 - m).to_u8()
-                out.push(g)
-                out.push(g)
-                out.push(g)
+        }
+        if f > 1 {
+            for k in 0..ow {
+                out.push((sums[k * 3] / full).to_u8())
+                out.push((sums[k * 3 + 1] / full).to_u8())
+                out.push((sums[k * 3 + 2] / full).to_u8())
                 out.push(255)
             }
         }
     }
-    out
+    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out }
 }
 
 pub fn mask_rgba(w: u64, h: u64, invert: bool, d: [u8], fill: gfx.Color) -> Vec<u8> {
@@ -459,7 +477,7 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
             .Some(c) => colorspace(mut p, res, c, 0)?.kind == 2,
             .None => false,
         }
-        pix = if four { cmyk_picture(p.raw_stream(x), inverted(mut p, x)?, if depth == 0 { shrink } else { 1 }) } else { decode_jpeg(p.raw_stream(x), if depth == 0 { shrink } else { 1 }) }
+        pix = if four { cmyk_picture(p.raw_stream(x), inverted(mut p, x)?, shrink) } else { decode_jpeg(p.raw_stream(x), shrink) }
     } else {
         let fax = fl.len() == 1 && (fl[0] == "CCITTFaxDecode" || fl[0] == "CCF")
         let jb = fl.len() == 1 && fl[0] == "JBIG2Decode"
@@ -471,7 +489,7 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
         let data: Vec<u8> = if fax { fax_data(mut p, x, w, h)? } else if jb { jbig2_data(mut p, x, w, h)? } else { p.stream(x)? }
         if data.len() == 0 { return .None }
         let inv = inverted(mut p, x)?
-        let plain = depth == 0 && shrink > 1 && p.get(x, "SMask")? is .None && p.get(x, "Mask")? is .None
+        let plain = shrink > 1 && p.get(x, "SMask")? is .None && p.get(x, "Mask")? is .None
         if mask {
             if plain { return .Some(bits_rgba(w, h, shrink, true, inv, data, fill)) }
             pix = .Some(Pix { w: w.to_i32(), h: h.to_i32(), px: mask_rgba(w, h, inv, data, fill) })
@@ -483,21 +501,21 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
                 .None => cs_simple(0),
             }
             if plain && bpc == 1 && cs.kind == 0 { return .Some(bits_rgba(w, h, shrink, false, inv, data, fill)) }
-            pix = .Some(Pix { w: w.to_i32(), h: h.to_i32(), px: samples_rgba(cs, w, h, bpc, inv, data) })
+            pix = .Some(samples_rgba(cs, w, h, bpc, inv, data, shrink))
         }
     }
     let .Some(out) = pix else { return .None }
     if depth == 0 && !mask {
         if p.get(x, "SMask")? is .Some(s) {
-            if load_image(mut p, res, s, fill, 1, 1)? is .Some(m) { apply_alpha(mut out, m, 0) }
+            if load_image(mut p, res, s, fill, 1, shrink)? is .Some(m) { apply_alpha(mut out, m, 0) }
         } else if p.get(x, "Mask")? is .Some(s) {
             if p.kind(s) is .Stream { .. } {
-                if load_image(mut p, res, s, fill, 1, 1)? is .Some(m) { apply_alpha(mut out, m, 3) }
+                if load_image(mut p, res, s, fill, 1, shrink)? is .Some(m) { apply_alpha(mut out, m, 3) }
             }
         }
     }
     // What a scaled decode left over.
     let left = if w > 0 && out.w > 0 { shrink * out.w.to_u64() / w } else { 1 }
-    if depth == 0 && left >= 2 { return .Some(shrink_pix(out, left)) }
+    if left >= 2 { return .Some(shrink_pix(out, left)) }
     .Some(out)
 }

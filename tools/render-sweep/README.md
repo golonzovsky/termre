@@ -10,6 +10,8 @@ cc -O2 -w -I$MU/include tools/render-sweep/cmp.c $MU/lib/libmupdf.a $MU/lib/libm
 BOOKS=~/Documents/books python3 tools/render-sweep/sweep.py 0.1,0.5,0.9
 ```
 
+On Linux, link with `-lstdc++` where these commands say `-lc++`.
+
 `sweep.py` renders pages at the given fractions of every PDF under `$BOOKS` with both renderers at 2x and prints, in aggregate, how many matched, what was skipped (images, fonts) and the worst pages by pixel difference. `fx.c` extracts fonts and images from a page as test fixtures.
 
 ## Text

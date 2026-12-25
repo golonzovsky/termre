@@ -1,6 +1,6 @@
 import os,subprocess,json,sys
 R=os.environ.get('MU','mupdf-out'); L=os.environ.get('BLOOD_LIB','blood-out'); HERE=os.path.dirname(os.path.abspath(__file__)); OUT=os.environ.get('SWEEP_DIR','/tmp/re-sweep'); os.makedirs(OUT,exist_ok=True)
-subprocess.run(['/usr/bin/cc','-O2','-w','-I'+R+'/include','-I'+L,HERE+'/bench.c',L+'/libre.a',R+'/lib/libmupdf.a',R+'/lib/libmupdf-third.a','-lm','-lc++','-o',OUT+'/bench'],check=True)
+subprocess.run(['/usr/bin/cc','-O2','-w','-I'+R+'/include','-I'+L,HERE+'/bench.c',L+'/libre.a',R+'/lib/libmupdf.a',R+'/lib/libmupdf-third.a','-lm','-lc++' if sys.platform=='darwin' else '-lstdc++','-o',OUT+'/bench'],check=True)
 books=sorted(os.path.join(r,f) for r,_,fs in os.walk(os.path.expanduser(os.environ.get('BOOKS','~/Documents/books'))) for f in fs if f.lower().endswith('.pdf'))
 o=subprocess.run([OUT+'/bench']+books,capture_output=True,text=True,timeout=3000).stdout
 rows=[json.loads(l) for l in o.split('\n') if l.startswith('{"book"')]

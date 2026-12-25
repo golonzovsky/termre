@@ -22,6 +22,18 @@ pub fn Pdf.open(move data: Vec<u8>) -> Pdf fails { pdf.Error } {
     Pdf { data, doc, pages }
 }
 
+/// Whether the parser has kept so many objects that it is near its limit and should start over.
+pub fn Pdf.crowded(p: Pdf) -> bool {
+    p.doc.arena.items().len() > 1_500_000 || p.doc.arena.entries().len() > 1_500_000
+}
+
+/// Parses the file again, forgetting every object read so far; object handles from before are no longer valid.
+pub fn Pdf.reopen(mut p: Pdf) fails { pdf.Error } {
+    let doc = pdf.parse_doc(p.data)?
+    p.doc = move doc
+    p.pages = pdf.collect_pages(p.data, mut p.doc)?
+}
+
 pub fn Pdf.kind(p: Pdf, id: pdf.ObjId) -> pdf.Obj {
     pdf.arena_get(p.doc.arena, id)
 }
