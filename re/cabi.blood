@@ -2,6 +2,58 @@ namespace re
 
 priv struct Open {
     priv doc: Pdf
+    priv text_of: i64 = -1
+    priv text: TextPage = TextPage { lines: [], styles: [], names: [] }
+}
+
+/// Makes `state.text` the text of `page`; false if it cannot be read.
+fn Open.read(mut state: Open, page: u32) -> bool needs { std.sys.Fs } {
+    if page.to_u64() >= state.doc.pages.len() { return false }
+    if state.text_of == page.to_i64() { return true }
+    let got = try page_text(mut state.doc, page.to_u64())
+    match got {
+        .Ok(t) => {
+            state.text = move t
+            state.text_of = page.to_i64()
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+fn put_text(s: str, mut out: [u8]) -> i64 {
+    if s.len() > out.len() { return -s.len().to_i64() }
+    for i in 0..s.len() { out[i] = s.byte(i) }
+    s.len().to_i64()
+}
+
+fn put_rects(rects: [Rect], mut out: [f32]) -> i32 {
+    let n: u64 = 0
+    for r in rects {
+        if r.x1 <= r.x0 { continue }
+        if n * 4 + 3 >= out.len() { break }
+        out[n * 4] = r.x0
+        out[n * 4 + 1] = r.y0
+        out[n * 4 + 2] = r.x1
+        out[n * 4 + 3] = r.y1
+        n += 1
+    }
+    n.to_i32()
+}
+
+/// A title or address with nothing in it that would break the line it is written on.
+fn one_line(s: str) -> str {
+    s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+}
+
+/// Where `y` of page `n`, in PDF space, falls measured down from the page's top; 0 when there is no position.
+fn Open.from_top(mut state: Open, n: i64, y: f64) -> f64 {
+    if n < 0 || n.to_u64() >= state.doc.pages.len() || y == 0.0 { return 0.0 }
+    let got = try state.doc.page(n.to_u64())
+    match got {
+        .Ok(pg) => pg.y1 - y,
+        .Err(_) => 0.0,
+    }
 }
 
 /// A handle for the PDF at `path`, 0 if it cannot be read.
@@ -95,4 +147,147 @@ pub fn c_render_region(handle: u64, page: u32, zoom: f32, x: i32, y: i32, w: i32
         }
         (n * 3).to_i64()
     }
+}
+
+/// Writes one rectangle (x0, y0, x1, y1 in points from the page's top left) per line of each place `needle` occurs.
+/// Returns how many were written.
+@export("re_search")
+pub fn c_search(handle: u64, page: u32, needle: [u8], mut quads: [f32]) -> i32 {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    provide { std.sys.Host } {
+        if !state.read(page) { return 0 }
+        put_rects(state.text.search(std.text.from_utf8_slice(needle) ?? ""), mut quads)
+    }
+}
+
+/// The text of the line nearest to a point within 24 points; returns its length in bytes.
+@export("re_line_at")
+pub fn c_line_at(handle: u64, page: u32, x: f32, y: f32, mut out: [u8]) -> i64 {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    provide { std.sys.Host } {
+        if !state.read(page) { return 0 }
+        put_text(state.text.line_at(x, y, 24.0), mut out)
+    }
+}
+
+/// The text between two points and its rectangles; `count[0]` receives how many rectangles were written.
+@export("re_select")
+pub fn c_select(handle: u64, page: u32, ax: f32, ay: f32, bx: f32, by: f32, mut quads: [f32], mut text: [u8], mut count: [i32]) -> i64 {
+    if count.len() > 0 { count[0] = 0 }
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    provide { std.sys.Host } {
+        if !state.read(page) { return 0 }
+        let (s, rects) = state.text.select(ax, ay, bx, by)
+        let n = put_rects(rects, mut quads)
+        if count.len() > 0 { count[0] = n }
+        put_text(s, mut text)
+    }
+}
+
+/// The box around the page's text, clipped to the page; false when it has none.
+@export("re_text_bounds")
+pub fn c_text_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return false }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    if out.len() < 4 { return false }
+    let have = provide { std.sys.Host } { state.read(page) }
+    if !have { return false }
+    let got = try state.doc.page(page.to_u64())
+    let .Ok(pg) = got else { return false }
+    let w = (pg.x1 - pg.x0).to_f32()
+    let h = (pg.y1 - pg.y0).to_f32()
+    let b = state.text.bounds()
+    let r = Rect { x0: std.num.max(b.x0, 0.0f32), y0: std.num.max(b.y0, 0.0f32), x1: std.num.min(b.x1, w), y1: std.num.min(b.y1, h) }
+    if r.x1 <= r.x0 || r.y1 <= r.y0 { return false }
+    out[0] = r.x0
+    out[1] = r.y0
+    out[2] = r.x1
+    out[3] = r.y1
+    true
+}
+
+/// The box around everything that leaves a mark on the page, found by drawing it small; false for a blank page.
+@export("re_content_bounds")
+pub fn c_content_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return false }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    if out.len() < 4 || page.to_u64() >= state.doc.pages.len() { return false }
+    provide { std.sys.Host } {
+        let got = try render_page(mut state.doc, page.to_u64(), 1.0)
+        let .Ok(pair) = got else { return false }
+        let (img, _) = pair
+        let w = img.w.to_u64()
+        let h = img.h.to_u64()
+        let x0 = w
+        let y0 = h
+        let x1: u64 = 0
+        let y1: u64 = 0
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4
+                if img.pixels[i] < 250 || img.pixels[i + 1] < 250 || img.pixels[i + 2] < 250 {
+                    if x < x0 { x0 = x }
+                    if x + 1 > x1 { x1 = x + 1 }
+                    if y < y0 { y0 = y }
+                    y1 = y + 1
+                }
+            }
+        }
+        if x1 <= x0 || y1 <= y0 { return false }
+        out[0] = x0.to_f32()
+        out[1] = y0.to_f32()
+        out[2] = x1.to_f32()
+        out[3] = y1.to_f32()
+        true
+    }
+}
+
+/// The document's ID as lowercase hex; returns its length, 0 when the file has none.
+@export("re_doc_id")
+pub fn c_doc_id(handle: u64, mut out: [u8]) -> i64 {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    let got = try doc_id(mut state.doc)
+    match got {
+        .Ok(id) => put_text(id, mut out),
+        .Err(_) => 0,
+    }
+}
+
+/// The outline as lines of `depth<TAB>page<TAB>y<TAB>uri<TAB>title`: page is 0-based or -1, y is in points from the
+/// target page's top. Returns the length, or the negated length needed.
+@export("re_outline")
+pub fn c_outline(handle: u64, mut out: [u8]) -> i64 {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    let got = try outline(mut state.doc)
+    let .Ok(items) = got else { return 0 }
+    let s = ""
+    for o in items {
+        let y = state.from_top(o.page, o.y)
+        s.push("${o.depth}\t${o.page}\t$y\t${one_line(o.uri)}\t${one_line(o.title)}\n")
+    }
+    put_text(s, mut out)
+}
+
+/// The page's links as lines of `x0 y0 x1 y1 page y uri`, in points from the page's top left; page is 0-based or -1.
+/// Returns the length, or the negated length needed.
+@export("re_links")
+pub fn c_links(handle: u64, page: u32, mut out: [u8]) -> i64 {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    if page.to_u64() >= state.doc.pages.len() { return 0 }
+    let here = try state.doc.page(page.to_u64())
+    let .Ok(pg) = here else { return 0 }
+    let got = try page_links(mut state.doc, page.to_u64())
+    let .Ok(links) = got else { return 0 }
+    let s = ""
+    for l in links {
+        let y = state.from_top(l.page, l.y)
+        s.push("${l.x0 - pg.x0} ${pg.y1 - l.y1} ${l.x1 - pg.x0} ${pg.y1 - l.y0} ${l.page} $y ${one_line(l.uri)}\n")
+    }
+    put_text(s, mut out)
 }

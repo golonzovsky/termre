@@ -35,6 +35,38 @@ static void re_track(fz_document *doc, const char *filename) {
   pthread_mutex_unlock(&re_mu);
 }
 
+// Locks the engine and returns the handle for `doc`, 0 (unlocked) when Blood is not in use for it.
+static uint64_t re_begin(fz_document *doc) {
+  if (!re_enabled()) return 0;
+  pthread_mutex_lock(&re_mu);
+  if (!re_entered) { blood_thread_enter(); re_entered = 1; }
+  for (int i = 0; i < 8; i++)
+    if (re_docs[i].doc == doc && re_docs[i].handle) return re_docs[i].handle;
+  pthread_mutex_unlock(&re_mu);
+  return 0;
+}
+
+static void re_end(void) { pthread_mutex_unlock(&re_mu); }
+
+// A text listing from the engine, NUL-terminated and malloc'd; NULL when there is none.
+static char *re_listing(uint64_t handle, int page) {
+  size_t cap = 1 << 16;
+  for (int tries = 0; tries < 2; tries++) {
+    char *buf = malloc(cap + 1);
+    if (!buf) return NULL;
+    int64_t n = page < 0 ? re_outline(handle, (uint8_t *)buf, cap) : re_links(handle, (uint32_t)page, (uint8_t *)buf, cap);
+    if (n > 0) { buf[n] = 0; return buf; }
+    free(buf);
+    if (n == 0) return NULL;
+    cap = (size_t)(-n);
+  }
+  return NULL;
+}
+
+static void re_quads(const float *r, int n, fz_quad *quads) {
+  for (int i = 0; i < n; i++) quads[i] = fz_quad_from_rect(fz_make_rect(r[i * 4], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3]));
+}
+
 static int re_draw(fz_page *page, fz_matrix ctm, fz_pixmap *pix) {
   if (!re_enabled() || ctm.b != 0 || ctm.c != 0 || ctm.a <= 0 || ctm.a != ctm.d || pix->n != 3) return 0;
   int ok = 0;
@@ -96,6 +128,38 @@ fz_page *fz_load_page_z(fz_context *ctx, fz_document *doc, int page_number) {
 }
 
 fz_link *fz_load_links_z(fz_context *ctx, fz_page *page) {
+#ifdef RE_BLOOD
+  {
+    uint64_t handle = re_begin(page->doc);
+    if (handle) {
+      char *text = re_listing(handle, page->number);
+      re_end();
+      fz_link *head = NULL, **tail = &head;
+      for (char *line = text; line && *line;) {
+        char *eol = strchr(line, '\n');
+        if (eol) *eol = 0;
+        char *p = line;
+        float x0 = strtof(p, &p), y0 = strtof(p, &p), x1 = strtof(p, &p), y1 = strtof(p, &p);
+        long target = strtol(p, &p, 10);
+        float ty = strtof(p, &p);
+        while (*p == ' ') p++;
+        char uri[64];
+        if (target >= 0) snprintf(uri, sizeof uri, "#re:%ld:%g", target, ty);
+        const char *where = target >= 0 ? uri : p;
+        if (*where) {
+          fz_link *l = NULL;
+          fz_try(ctx) { l = fz_new_link_of_size(ctx, sizeof(fz_link), fz_make_rect(x0, y0, x1, y1), where); }
+          fz_catch(ctx) { l = NULL; }
+          if (l) { *tail = l; tail = &l->next; }
+        }
+        if (!eol) break;
+        line = eol + 1;
+      }
+      free(text);
+      return head;
+    }
+  }
+#endif
   fz_link *links = NULL;
   fz_try(ctx) { links = fz_load_links(ctx, page); }
   fz_catch(ctx) {}
@@ -103,6 +167,14 @@ fz_link *fz_load_links_z(fz_context *ctx, fz_page *page) {
 }
 
 int fz_resolve_link_target_z(fz_context *ctx, fz_document *doc, const char *uri, float *yp) {
+#ifdef RE_BLOOD
+  if (uri && !strncmp(uri, "#re:", 4)) {
+    char *end = NULL;
+    long target = strtol(uri + 4, &end, 10);
+    if (yp) *yp = (end && *end == ':') ? strtof(end + 1, NULL) : 0;
+    return (int)target;
+  }
+#endif
   int page = -1;
   float x = 0, y = 0;
   fz_try(ctx) {
@@ -124,6 +196,33 @@ static void walk_outline(fz_outline *node, int depth, void *userdata, fz_outline
 }
 
 void fz_walk_outline_z(fz_context *ctx, fz_document *doc, void *userdata, fz_outline_visit_fn cb) {
+#ifdef RE_BLOOD
+  {
+    uint64_t handle = re_begin(doc);
+    if (handle) {
+      char *text = re_listing(handle, -1);
+      re_end();
+      for (char *line = text; line && *line;) {
+        char *eol = strchr(line, '\n');
+        if (eol) *eol = 0;
+        char *p = line;
+        long depth = strtol(p, &p, 10);
+        long target = strtol(p, &p, 10);
+        float ty = strtof(p, &p);
+        char *uri = *p == '\t' ? p + 1 : p;
+        char *title = strchr(uri, '\t');
+        if (title) *title++ = 0;
+        char local[64];
+        if (target >= 0) snprintf(local, sizeof local, "#re:%ld:%g", target, ty);
+        cb(userdata, title ? title : "", (int)depth, target >= 0 ? local : uri);
+        if (!eol) break;
+        line = eol + 1;
+      }
+      free(text);
+      return;
+    }
+  }
+#endif
   fz_outline *root = NULL;
   fz_try(ctx) { root = fz_load_outline(ctx, doc); }
   fz_catch(ctx) { return; }
@@ -417,6 +516,18 @@ int fz_extract_pages_z(
 }
 
 int fz_page_content_bbox_z(fz_context *ctx, fz_page *page, fz_rect *out) {
+#ifdef RE_BLOOD
+  {
+    uint64_t handle = re_begin(page->doc);
+    if (handle) {
+      float r[4];
+      int ok = re_content_bounds(handle, (uint32_t)page->number, r, 4);
+      re_end();
+      if (ok) *out = fz_make_rect(r[0], r[1], r[2], r[3]);
+      return ok;
+    }
+  }
+#endif
   int ok = 0;
   fz_device *dev = NULL;
   fz_rect bbox = fz_empty_rect;
@@ -434,6 +545,18 @@ int fz_page_content_bbox_z(fz_context *ctx, fz_page *page, fz_rect *out) {
 }
 
 int fz_page_text_bbox_z(fz_context *ctx, fz_document *doc, int page_number, fz_rect *out) {
+#ifdef RE_BLOOD
+  {
+    uint64_t handle = re_begin(doc);
+    if (handle) {
+      float r[4];
+      int ok = re_text_bounds(handle, (uint32_t)page_number, r, 4);
+      re_end();
+      if (ok) *out = fz_make_rect(r[0], r[1], r[2], r[3]);
+      return ok;
+    }
+  }
+#endif
   int ok = 0;
   fz_page *page = NULL;
   fz_stext_page *st = NULL;
@@ -468,6 +591,19 @@ int fz_page_text_bbox_z(fz_context *ctx, fz_document *doc, int page_number, fz_r
 }
 
 int fz_search_page_z(fz_context *ctx, fz_document *doc, int page_number, const char *needle, fz_quad *quads, int max_quads) {
+#ifdef RE_BLOOD
+  {
+    uint64_t handle = re_begin(doc);
+    if (handle) {
+      float *r = malloc(sizeof(float) * 4 * (size_t)(max_quads > 0 ? max_quads : 1));
+      int n = r ? re_search(handle, (uint32_t)page_number, (const uint8_t *)needle, strlen(needle), r, (size_t)max_quads * 4) : 0;
+      re_end();
+      if (r) re_quads(r, n, quads);
+      free(r);
+      return n;
+    }
+  }
+#endif
   int count = 0;
   fz_try(ctx) { count = fz_search_page_number(ctx, doc, page_number, needle, NULL, quads, max_quads); }
   fz_catch(ctx) { count = 0; }
@@ -504,6 +640,18 @@ static void find_line_at(fz_stext_block *blocks, float x, float y, line_find *bf
 }
 
 int fz_line_text_at_z(fz_context *ctx, fz_document *doc, int page_number, float x, float y, char *out, int out_size) {
+#ifdef RE_BLOOD
+  {
+    uint64_t handle = re_begin(doc);
+    if (handle) {
+      int64_t n = out_size > 1 ? re_line_at(handle, (uint32_t)page_number, x, y, (uint8_t *)out, (size_t)out_size - 1) : 0;
+      re_end();
+      if (n < 0) n = 0;
+      out[n] = 0;
+      return (int)n;
+    }
+  }
+#endif
   int written = 0;
   fz_page *page = NULL;
   fz_stext_page *st = NULL;
@@ -540,6 +688,26 @@ int fz_selection_z(fz_context *ctx, fz_document *doc, int page_number,
                    float ax, float ay, float bx, float by,
                    fz_quad *quads, int max_quads, int *quad_count,
                    char *text_out, int text_out_size) {
+#ifdef RE_BLOOD
+  {
+    uint64_t handle = re_begin(doc);
+    if (handle) {
+      float *r = malloc(sizeof(float) * 4 * (size_t)(max_quads > 0 ? max_quads : 1));
+      int32_t count = 0;
+      int64_t n = (r && text_out_size > 1)
+                      ? re_select(handle, (uint32_t)page_number, ax, ay, bx, by, r, (size_t)max_quads * 4, (uint8_t *)text_out,
+                                  (size_t)text_out_size - 1, &count, 1)
+                      : 0;
+      re_end();
+      if (n < 0) n = 0;
+      if (r) re_quads(r, count, quads);
+      free(r);
+      *quad_count = count;
+      text_out[n] = 0;
+      return (int)n;
+    }
+  }
+#endif
   int written = 0;
   fz_page *page = NULL;
   fz_stext_page *st = NULL;
@@ -617,6 +785,18 @@ unsigned char *fz_pixmap_png_z(fz_context *ctx, fz_pixmap *pix, size_t *out_len)
 }
 
 int fz_pdf_id_hex_z(fz_context *ctx, fz_document *doc, char *out, int out_size) {
+#ifdef RE_BLOOD
+  {
+    uint64_t handle = re_begin(doc);
+    if (handle) {
+      int64_t n = out_size > 1 ? re_doc_id(handle, (uint8_t *)out, (size_t)out_size - 1) : 0;
+      re_end();
+      if (n < 0) n = 0;
+      out[n] = 0;
+      return (int)n;
+    }
+  }
+#endif
   int written = 0;
   fz_try(ctx) {
     pdf_document *pdoc = pdf_specifics(ctx, doc);
