@@ -2,15 +2,16 @@ namespace re
 
 priv struct Open {
     priv doc: Pdf
+    priv cache: Cache = Cache.new()
     priv text_of: i64 = -1
-    priv text: TextPage = TextPage { lines: [], styles: [], names: [] }
+    priv text: TextPage = TextPage { lines: [], styles: [], names: [], marks: [], w: 0.0, h: 0.0 }
 }
 
 /// Makes `state.text` the text of `page`; false if it cannot be read.
 fn Open.read(mut state: Open, page: u32) -> bool needs { std.sys.Fs } {
     if page.to_u64() >= state.doc.pages.len() { return false }
     if state.text_of == page.to_i64() { return true }
-    let got = try page_text(mut state.doc, page.to_u64())
+    let got = try page_text(mut state.doc, mut state.cache, page.to_u64())
     match got {
         .Ok(t) => {
             state.text = move t
@@ -110,7 +111,7 @@ pub fn c_render(handle: u64, page: u32, zoom: f32, mut out: [u8], mut dims: [i32
     defer { std.hot.box_put<Open>(handle, move state) }
     if page.to_u64() >= state.doc.pages.len() || dims.len() < 2 { return 0 }
     provide { std.sys.Host } {
-        let got = try render_page(mut state.doc, page.to_u64(), zoom.to_f64())
+        let got = try render_page(mut state.doc, mut state.cache, page.to_u64(), zoom.to_f64())
         let .Ok(pair) = got else { return 0 }
         let (img, _) = pair
         dims[0] = img.w.to_i32()
@@ -137,7 +138,7 @@ pub fn c_render_region(handle: u64, page: u32, zoom: f32, x: i32, y: i32, w: i32
     defer { std.hot.box_put<Open>(handle, move state) }
     if page.to_u64() >= state.doc.pages.len() { return 0 }
     provide { std.sys.Host } {
-        let got = try render_region(mut state.doc, page.to_u64(), zoom.to_f64(), x, y, w, h)
+        let got = try render_region(mut state.doc, mut state.cache, page.to_u64(), zoom.to_f64(), x, y, w, h)
         let .Ok(pair) = got else { return 0 }
         let (img, _) = pair
         for i in 0..n {
@@ -216,7 +217,7 @@ pub fn c_content_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
     defer { std.hot.box_put<Open>(handle, move state) }
     if out.len() < 4 || page.to_u64() >= state.doc.pages.len() { return false }
     provide { std.sys.Host } {
-        let got = try render_page(mut state.doc, page.to_u64(), 1.0)
+        let got = try render_page(mut state.doc, mut state.cache, page.to_u64(), 1.0)
         let .Ok(pair) = got else { return false }
         let (img, _) = pair
         let w = img.w.to_u64()
@@ -290,4 +291,24 @@ pub fn c_links(handle: u64, page: u32, mut out: [u8]) -> i64 {
         s.push("${l.x0 - pg.x0} ${pg.y1 - l.y1} ${l.x1 - pg.x0} ${pg.y1 - l.y0} ${l.page} $y ${one_line(l.uri)}\n")
     }
     put_text(s, mut out)
+}
+
+/// The events of one page for the Markdown writer (see `extract_page`), with pictures written into `dir`.
+/// `images[0]` is how many pictures earlier pages wrote and receives the new total. Returns the length, the negated
+/// length needed, or 0 on failure.
+@export("re_extract_page")
+pub fn c_extract_page(handle: u64, page: u32, scale: f32, black: u32, white: u32, dir: [u8], mut images: [u32], mut out: [u8]) -> i64 {
+    let .Some(state) = std.hot.try_box_take<Open>(handle) else { return 0 }
+    defer { std.hot.box_put<Open>(handle, move state) }
+    if page.to_u64() >= state.doc.pages.len() || images.len() < 1 { return 0 }
+    let events = std.bytes.Bytes.new()
+    provide { std.sys.Host } {
+        let got = try extract_page(mut state.doc, mut state.cache, page.to_u64(), scale, black, white, std.text.from_utf8_slice(dir) ?? ".", images[0], mut events)
+        let .Ok(made) = got else { return 0 }
+        let v = events.view_of()
+        if v.len() > out.len() { return -v.len().to_i64() }
+        for i in 0..v.len() { out[i] = v[i] }
+        images[0] += made
+        v.len().to_i64()
+    }
 }

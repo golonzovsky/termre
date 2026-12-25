@@ -464,6 +464,68 @@ int fz_extract_pages_z(
     const char *image_dir_abs,
     fz_extract_event_fn on_event, void *event_userdata,
     fz_progress_fn on_progress, void *progress_userdata) {
+#ifdef RE_BLOOD
+  if (re_enabled()) {
+    static fz_char_z line[EXTRACT_MAX_LINE_CHARS];
+    size_t cap = 1 << 20;
+    uint8_t *buf = malloc(cap);
+    uint32_t images = 0;
+    int total = end_page - start_page;
+    int used = 0;
+    for (int p = start_page; buf && p < end_page; p++) {
+      if (on_progress) on_progress(progress_userdata, p - start_page, total);
+      uint64_t handle = re_begin(doc);
+      if (!handle) break;
+      used = 1;
+      int64_t n = re_extract_page(handle, (uint32_t)p, scale, (uint32_t)black, (uint32_t)white, (const uint8_t *)image_dir_abs,
+                                  strlen(image_dir_abs), &images, 1, buf, cap);
+      if (n < 0) {
+        cap = (size_t)(-n);
+        uint8_t *bigger = realloc(buf, cap);
+        if (bigger) {
+          buf = bigger;
+          n = re_extract_page(handle, (uint32_t)p, scale, (uint32_t)black, (uint32_t)white, (const uint8_t *)image_dir_abs,
+                              strlen(image_dir_abs), &images, 1, buf, cap);
+        }
+      }
+      re_end();
+      for (int64_t at = 0; at < n;) {
+        int kind = buf[at++];
+        if (kind == FZ_EXTRACT_EVENT_PAGE_START) {
+          fz_char_z body = {0};
+          memcpy(&body.size, buf + at, 4);
+          at += 4;
+          on_event(event_userdata, kind, &body, 1, NULL);
+        } else if (kind == FZ_EXTRACT_EVENT_LINE) {
+          uint32_t count;
+          memcpy(&count, buf + at, 4);
+          at += 4;
+          uint32_t take = count < EXTRACT_MAX_LINE_CHARS ? count : EXTRACT_MAX_LINE_CHARS;
+          memcpy(line, buf + at, (size_t)take * sizeof(fz_char_z));
+          at += (int64_t)count * (int64_t)sizeof(fz_char_z);
+          on_event(event_userdata, kind, line, (int)take, NULL);
+        } else if (kind == FZ_EXTRACT_EVENT_IMAGE) {
+          uint32_t len;
+          char name[64];
+          memcpy(&len, buf + at, 4);
+          at += 4;
+          uint32_t take = len < sizeof name - 1 ? len : sizeof name - 1;
+          memcpy(name, buf + at, take);
+          name[take] = 0;
+          at += len;
+          on_event(event_userdata, kind, NULL, 0, name);
+        } else {
+          on_event(event_userdata, kind, NULL, 0, NULL);
+        }
+      }
+    }
+    free(buf);
+    if (used) {
+      if (on_progress) on_progress(progress_userdata, total, total);
+      return 1;
+    }
+  }
+#endif
   extract_state st = {
     .on_event = on_event,
     .event_userdata = event_userdata,

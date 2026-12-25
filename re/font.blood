@@ -428,7 +428,7 @@ pub fn load_font(mut p: Pdf, f: pdf.ObjId) -> Font needs { std.sys.Fs } fails { 
     }
     out.bold = out.name.contains("Bold") || out.name.contains("Black") || out.name.contains("Heavy") || (flags & 262144) != 0
     out.italic = out.name.contains("Italic") || out.name.contains("Oblique") || (flags & 64) != 0
-    out.mono = out.name.contains("Mono") || out.name.contains("Courier") || out.name.contains("Consolas") || (flags & 1) != 0
+    out.mono = out.name.contains("Mono") || out.name.contains("Courier") || out.name.contains("Consolas") || out.name.contains("Menlo") || out.name.contains("LetterGothic") || out.name.contains("Typewriter") || out.name.contains("CMTT") || out.name.contains("CMSLTT") || (flags & 1) != 0
     if p.get(f, "ToUnicode")? is .Some(tu) {
         if p.kind(tu) is .Stream { .. } {
             let body = try p.stream(tu)

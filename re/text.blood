@@ -15,6 +15,24 @@ pub struct Ch {
 
 pub struct Line {
     chars: Vec<Ch>
+    /// How many characters had been drawn on the page before this line's first.
+    start: u64
+}
+
+/// Something drawn that is not text: where in the order of drawing, and where on the page.
+@derive(Copy)
+pub struct Mark {
+    at: u64
+    rect: Rect
+}
+
+/// A run of lines that belong together, or (`art`) a drawing.
+@derive(Copy)
+pub struct Block {
+    art: bool
+    first: u64
+    count: u64
+    rect: Rect
 }
 
 @derive(Copy)
@@ -29,6 +47,9 @@ pub struct TextPage {
     /// By `Ch.font`.
     styles: Vec<Style>
     names: Vec<str>
+    marks: Vec<Mark>
+    w: f32
+    h: f32
 }
 
 @derive(Copy)
@@ -164,6 +185,8 @@ fn is_space(u: u32) -> bool { u == 32 || u == 9 || u == 0xa0 }
 pub fn build_lines(glyphs: [Ch]) -> TextPage {
     let lines: Vec<Line> = []
     let cur: Vec<Ch> = []
+    let start: u64 = 0
+    let seen: u64 = 0
     for g in glyphs {
         if cur.len() > 0 {
             let prev = cur[cur.len() - 1]
@@ -183,14 +206,16 @@ pub fn build_lines(glyphs: [Ch]) -> TextPage {
                     cur.push(Ch { u: 32, x0: prev.x1, y0: prev.y1, x1: g.x0, y1: g.y0, size: prev.size, font: prev.font })
                 }
             } else {
-                lines.push(Line { chars: move cur })
+                lines.push(Line { chars: move cur, start })
                 cur = []
+                start = seen
             }
         }
         cur.push(g)
+        seen += 1
     }
-    if cur.len() > 0 { lines.push(Line { chars: move cur }) }
-    TextPage { lines, styles: [], names: [] }
+    if cur.len() > 0 { lines.push(Line { chars: move cur, start }) }
+    TextPage { lines, styles: [], names: [], marks: [], w: 0.0, h: 0.0 }
 }
 
 fn line_top(l: Line) -> f32 {
@@ -389,4 +414,79 @@ pub fn TextPage.line_at(t: TextPage, x: f32, y: f32, reach: f32) -> str {
     let out: Vec<u8> = []
     for c in t.lines[best.to_u64()].chars { push_utf8(mut out, c.u) }
     std.text.from_utf8(out) ?? ""
+}
+
+fn join(a: Rect, b: Rect) -> Rect {
+    if a.x1 < a.x0 { return b }
+    if b.x1 < b.x0 { return a }
+    Rect { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+const NO_RECT: Rect = Rect { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 }
+
+pub fn Line.rect(l: Line) -> Rect {
+    let r = NO_RECT
+    for c in l.chars { if !is_space(c.u) { r = join(r, box_of(c)) } }
+    r
+}
+
+/// The page as blocks in the order it was drawn: lines less than a line and a half apart share a block, and a
+/// drawing between two lines parts them.
+pub fn TextPage.blocks(t: TextPage) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let mi: u64 = 0
+    let open = false
+    for li in 0..t.lines.len() {
+        let l = t.lines[li]
+        while mi < t.marks.len() && t.marks[mi].at <= l.start {
+            out.push(Block { art: true, first: 0, count: 0, rect: t.marks[mi].rect })
+            mi += 1
+            open = false
+        }
+        let near = false
+        if open && li > 0 {
+            let p = t.lines[li - 1].chars[t.lines[li - 1].chars.len() - 1]
+            let g = l.chars[0]
+            let dx = p.x1 - p.x0
+            let dy = p.y1 - p.y0
+            let len = std.f32.sqrt(dx * dx + dy * dy)
+            let ux = if len > 0.0 { dx / len } else { 1.0 }
+            let uy = if len > 0.0 { dy / len } else { 0.0 }
+            let off = std.f32.abs(-(g.x0 - p.x1) * uy + (g.y0 - p.y1) * ux)
+            near = off <= std.num.max(p.size, 0.01f32) * 1.5
+        }
+        if near {
+            let last = out.len() - 1
+            out[last] = Block { art: false, first: out[last].first, count: out[last].count + 1, rect: join(out[last].rect, l.rect()) }
+        } else {
+            out.push(Block { art: false, first: li, count: 1, rect: l.rect() })
+            open = true
+        }
+    }
+    while mi < t.marks.len() {
+        out.push(Block { art: true, first: 0, count: 0, rect: t.marks[mi].rect })
+        mi += 1
+    }
+    out
+}
+
+/// The size most of the page's text is set in, to the nearest point; 10 when there is none.
+pub fn TextPage.body_size(t: TextPage) -> f32 {
+    let counts: Vec<u32> = Vec.filled(200, 0)
+    for l in t.lines {
+        for c in l.chars {
+            if c.u <= 32 { continue }
+            let i = (c.size + 0.5).to_u64()
+            if i < 200 { counts[i] += 1 }
+        }
+    }
+    let best: u64 = 10
+    let most: u32 = 0
+    for i in 4..200u64 {
+        if counts[i] > most {
+            most = counts[i]
+            best = i
+        }
+    }
+    best.to_f32()
 }

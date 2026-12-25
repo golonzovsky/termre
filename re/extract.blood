@@ -1,0 +1,113 @@
+namespace re
+
+pub const EV_PAGE_START: u8 = 0
+pub const EV_LINE: u8 = 1
+pub const EV_BLOCK_END: u8 = 2
+pub const EV_IMAGE: u8 = 3
+pub const EV_PAGE_END: u8 = 4
+
+fn area(r: Rect) -> f32 {
+    if r.x1 > r.x0 && r.y1 > r.y0 { (r.x1 - r.x0) * (r.y1 - r.y0) } else { 0.0 }
+}
+
+fn overlap(a: Rect, b: Rect) -> f32 {
+    area(Rect { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) })
+}
+
+fn tint(c: u8, black: u32, white: u32, shift: u32) -> u8 {
+    let lo = (black >> shift) & 255
+    let hi = (white >> shift) & 255
+    ((lo * (255 - c.to_u32()) + hi * c.to_u32()) / 255).to_u8()
+}
+
+/// The page as the events the reader's Markdown writer takes: a body size, lines of styled characters, block ends and
+/// pictures of whatever is a drawing and not a frame around text. Each event is a kind byte and then: for the page
+/// start a float; for a line a count and that many 16-byte characters (code point, bold, italic, mono, pad, size,
+/// baseline y); for an image a length and its file name. Pictures go to `dir` as `img<N>.png`, numbered after
+/// `images`; returns how many were written.
+pub fn extract_page(mut p: Pdf, mut cache: Cache, n: u64, scale: f32, black: u32, white: u32, dir: str, images: u32, mut out: std.bytes.Bytes) -> u32 needs { std.sys.Fs } fails { pdf.Error } {
+    let t = page_text(mut p, mut cache, n)?
+    let blocks = t.blocks()
+    out.push_byte(EV_PAGE_START)
+    out.push_u32_le(std.f32.to_bits(t.body_size()))
+    let footer = t.h - t.h * 0.05
+    let pending = NO_RECT
+    let made: u32 = 0
+    let bi: u64 = 0
+    loop {
+        let last = bi >= blocks.len()
+        let flush = last || !blocks[bi].art
+        if !last && blocks[bi].rect.y0 >= footer {
+            bi += 1
+            continue
+        }
+        if flush && pending.x1 > pending.x0 {
+            let r = Rect { x0: std.num.max(pending.x0, 0.0f32), y0: std.num.max(pending.y0, 0.0f32), x1: std.num.min(pending.x1, t.w), y1: std.num.min(pending.y1, t.h) }
+            pending = NO_RECT
+            let w = r.x1 - r.x0
+            let h = r.y1 - r.y0
+            let covered: f32 = 0.0
+            for b in blocks { if !b.art { covered += overlap(b.rect, r) } }
+            let whole = w > 0.95 * t.w && h > 0.95 * t.h
+            if w >= 30.0 && h >= 30.0 && !whole && covered / area(r) <= 0.25 {
+                let z = if scale > 0.0 { scale } else { 4.0 }
+                let got = try render_region(mut p, mut cache, n, z.to_f64(), (r.x0 * z).to_i32(), (r.y0 * z).to_i32(), (w * z + 0.5).to_i32(), (h * z + 0.5).to_i32())
+                if got is .Ok(pair) {
+                    let (img, _) = pair
+                    let i: u64 = 0
+                    while i + 3 < img.pixels.len() {
+                        img.pixels[i] = tint(img.pixels[i], black, white, 16)
+                        img.pixels[i + 1] = tint(img.pixels[i + 1], black, white, 8)
+                        img.pixels[i + 2] = tint(img.pixels[i + 2], black, white, 0)
+                        i += 4
+                    }
+                    let name = "img${images + made + 1}.png"
+                    let png: Vec<u8> = image.png_encode(img) catch { _ => [] }
+                    let saved = try std.sys.Fs.write("$dir/$name", png)
+                    if png.len() > 0 && saved is .Ok(_) {
+                        made += 1
+                        out.push_byte(EV_IMAGE)
+                        out.push_u32_le(name.len().to_u32())
+                        out.push_str(name)
+                    }
+                }
+            }
+        }
+        if last { break }
+        let b = blocks[bi]
+        bi += 1
+        if b.art {
+            pending = join(pending, b.rect)
+            continue
+        }
+        let line: Vec<Ch> = []
+        for li in b.first..(b.first + b.count) {
+            let l = t.lines[li]
+            for c in l.chars { line.push(c) }
+            // A word broken over two lines comes out whole.
+            if li + 1 < b.first + b.count && line.len() > 1 && is_hyphen(line[line.len() - 1].u) {
+                let next = t.lines[li + 1].chars[0].u
+                if next >= 97 && next <= 122 {
+                    line.truncate(line.len() - 1)
+                    continue
+                }
+            }
+            out.push_byte(EV_LINE)
+            out.push_u32_le(line.len().to_u32())
+            for c in line {
+                let s = if c.font.to_u64() < t.styles.len() { t.styles[c.font.to_u64()] } else { Style { bold: false, italic: false, mono: false } }
+                out.push_u32_le(c.u)
+                out.push_byte(if s.bold { 1 } else { 0 })
+                out.push_byte(if s.italic { 1 } else { 0 })
+                out.push_byte(if s.mono { 1 } else { 0 })
+                out.push_byte(0)
+                out.push_u32_le(std.f32.to_bits(c.size))
+                out.push_u32_le(std.f32.to_bits(c.y0))
+            }
+            line.clear()
+        }
+        out.push_byte(EV_BLOCK_END)
+    }
+    out.push_byte(EV_PAGE_END)
+    made
+}

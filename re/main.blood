@@ -19,7 +19,8 @@ fn render_cmd(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError,
     let t0 = std.sys.Clock.now()
     let .Some(p) = open_file(args[0])? else { return 3 }
     let t1 = std.sys.Clock.now()
-    let (img, st) = try { render_page(mut p, page, zoom)? } catch {
+    let cache = Cache.new()
+    let (img, st) = try { render_page(mut p, mut cache, page, zoom)? } catch {
         e => {
             std.sys.Stdio.eprintln(pdf.format_pdf_error(e))
             return 3
@@ -38,7 +39,8 @@ fn text_cmd(args: [str], query: str) -> u8 needs { std.sys.Host } fails { std.sy
     let page = (std.num.parse_u64(args[1]) ?? 1) - 1
     let .Some(p) = open_file(args[0])? else { return 3 }
     let t0 = std.sys.Clock.now()
-    let t = try { page_text(mut p, page)? } catch {
+    let cache = Cache.new()
+    let t = try { page_text(mut p, mut cache, page)? } catch {
         e => {
             std.sys.Stdio.eprintln(pdf.format_pdf_error(e))
             return 3
