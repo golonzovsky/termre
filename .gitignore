@@ -33,3 +33,4 @@ lima.yaml
 *.epub
 
 .blood/
+blood-out/

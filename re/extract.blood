@@ -52,8 +52,8 @@ pub fn extract_page(mut p: Pdf, mut cache: Cache, n: u64, scale: f32, black: u32
             if w >= 30.0 && h >= 30.0 && !whole && covered / area(r) <= 0.25 {
                 let z = if scale > 0.0 { scale } else { 4.0 }
                 let got = try render_region(mut p, mut cache, n, z.to_f64(), (r.x0 * z).to_i32(), (r.y0 * z).to_i32(), (w * z + 0.5).to_i32(), (h * z + 0.5).to_i32())
-                if got is .Ok(pair) {
-                    let (img, _) = pair
+                if got is .Ok(shot) {
+                    let img = shot.image()
                     let i: u64 = 0
                     while i + 3 < img.pixels.len() {
                         img.pixels[i] = tint(img.pixels[i], black, white, 16)

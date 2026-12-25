@@ -25,10 +25,12 @@ pub struct Font {
     bold: bool
     italic: bool
     mono: bool
+    /// The face as the rasteriser knows it, for cached glyphs; 0 when glyphs are drawn as outlines.
+    gface: u32
 }
 
 fn Font.empty() -> Font {
-    Font { loaded: .None, composite: false, units: 1000.0, gids: [], widths: [], cid_w: Map.new(), dw: 1.0, cid_gid: [], type3: false, procs: [], matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0], res: .None, t1: .None, uni: [], to_uni: Map.new(), name: "", bold: false, italic: false, mono: false }
+    Font { loaded: .None, composite: false, units: 1000.0, gids: [], widths: [], cid_w: Map.new(), dw: 1.0, cid_gid: [], type3: false, procs: [], matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0], res: .None, t1: .None, uni: [], to_uni: Map.new(), name: "", bold: false, italic: false, mono: false, gface: 0 }
 }
 
 /// Appends the text character code `code` stands for; U+FFFD when the font does not say.

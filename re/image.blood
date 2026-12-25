@@ -251,6 +251,93 @@ fn decode_picture(bytes: [u8]) -> Option<Pix> {
     .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: img.pixels })
 }
 
+/// A JPEG decoded at an eighth, quarter or half of its size when it will be drawn at most that large.
+fn decode_jpeg(bytes: [u8], shrink: u64) -> Option<Pix> {
+    let scale: u32 = if shrink >= 8 { 1 } else if shrink >= 4 { 2 } else if shrink >= 2 { 4 } else { 8 }
+    if scale == 8 { return decode_picture(bytes) }
+    let img = try { image.jpeg_decode(bytes, image.Caps.default(), scale)? } catch { _ => return decode_picture(bytes) }
+    .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: img.pixels })
+}
+
+/// One-bit samples averaged over `f` by `f` blocks: a stencil in `fill` when `mask`, else grey. A clear bit is ink
+/// unless `invert`.
+pub fn bits_rgba(w: u64, h: u64, f: u64, mask: bool, invert: bool, d: [u8], fill: gfx.Color) -> Pix {
+    let ow = (w + f - 1) / f
+    let oh = (h + f - 1) / f
+    let row = (w + 7) / 8
+    let blank: u8 = if invert { 0 } else { 255 }
+    let sums: Vec<u32> = Vec.filled(ow, 0)
+    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    let r = (fill.r * 255.0 + 0.5).to_u8()
+    let g = (fill.g * 255.0 + 0.5).to_u8()
+    let b = (fill.b * 255.0 + 0.5).to_u8()
+    let full = (f * f).to_u32()
+    for oy in 0..oh {
+        for k in 0..ow { sums[k] = 0 }
+        for y in (oy * f)..std.num.min(h, (oy + 1) * f) {
+            let base = y * row
+            if base + row > d.len() { break }
+            let line = d[base..(base + row)]
+            for bx in 0..row {
+                let v = line[bx]
+                if v == blank { continue }
+                let ink = if invert { v } else { ~v }
+                for bit in 0..8u64 {
+                    let x = bx * 8 + bit
+                    if x >= w { break }
+                    if ((ink >> (7 - bit).to_u8()) & 1) != 0 { sums[x / f] += 1 }
+                }
+            }
+        }
+        for k in 0..ow {
+            let a = (sums[k] * 255 / full).to_u8()
+            if mask {
+                out.push(r)
+                out.push(g)
+                out.push(b)
+                out.push(a)
+            } else {
+                out.push(255 - a)
+                out.push(255 - a)
+                out.push(255 - a)
+                out.push(255)
+            }
+        }
+    }
+    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out }
+}
+
+/// `p` averaged over `f` by `f` blocks.
+pub fn shrink_pix(p: Pix, f: u64) -> Pix {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    if f < 2 || w < f || h < f { return Pix { w: p.w, h: p.h, px: p.px.clone() } }
+    let ow = w / f
+    let oh = h / f
+    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    let sums: Vec<u32> = Vec.filled(ow * 4, 0)
+    let full = (f * f).to_u32()
+    let src = p.px.view_of()
+    for oy in 0..oh {
+        for k in 0..(ow * 4) { sums[k] = 0 }
+        for y in (oy * f)..((oy + 1) * f) {
+            let line = src[(y * w * 4)..((y * w + ow * f) * 4)]
+            let at: u64 = 0
+            for ox in 0..ow {
+                for _ in 0..f {
+                    sums[ox * 4] += line[at].to_u32()
+                    sums[ox * 4 + 1] += line[at + 1].to_u32()
+                    sums[ox * 4 + 2] += line[at + 2].to_u32()
+                    sums[ox * 4 + 3] += line[at + 3].to_u32()
+                    at += 4
+                }
+            }
+        }
+        for k in 0..(ow * 4) { out.push((sums[k] / full).to_u8()) }
+    }
+    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out }
+}
+
 /// `d` with component `only` kept and the others' coefficients zeroed, so they decode to mid grey; `only` 3 keeps the
 /// fourth component, anything else keeps the first three.
 fn jpeg_isolate(d: [u8], only: u64) -> Vec<u8> {
@@ -319,12 +406,12 @@ fn jpeg_isolate(d: [u8], only: u64) -> Vec<u8> {
 /// A four-component JPEG as PDF means it: the components are inks, not the inverted values `image` assumes. `image`
 /// only returns the product of each ink with black, so the planes are recovered by decoding twice with the other
 /// planes held at mid grey, which costs a bit of precision.
-fn cmyk_picture(d: [u8], invert: bool) -> Option<Pix> {
+fn cmyk_picture(d: [u8], invert: bool, shrink: u64) -> Option<Pix> {
     let a = jpeg_isolate(d, 0)
     let b = jpeg_isolate(d, 3)
     if a.len() == 0 || b.len() == 0 { return .None }
-    let .Some(cmy) = decode_picture(a) else { return .None }
-    let .Some(kk) = decode_picture(b) else { return .None }
+    let .Some(cmy) = decode_jpeg(a, shrink) else { return .None }
+    let .Some(kk) = decode_jpeg(b, shrink) else { return .None }
     if cmy.px.len() != kk.px.len() { return .None }
     let out: Vec<u8> = Vec.with_capacity(cmy.px.len())
     let i: u64 = 0
@@ -355,7 +442,8 @@ fn apply_alpha(mut pix: Pix, m: Pix, ch: u64) {
     }
 }
 
-pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Color, depth: u64) -> Option<Pix> fails { pdf.Error } {
+/// The picture of image `x`; `shrink` says how many of its pixels fall on one drawn pixel, so less can be kept.
+pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Color, depth: u64, shrink: u64) -> Option<Pix> fails { pdf.Error } {
     let w = p.num_of(x, "Width", 0.0)?.to_u64()
     let h = p.num_of(x, "Height", 0.0)?.to_u64()
     if w == 0 || h == 0 || w * h > 100_000_000 { return .None }
@@ -371,7 +459,7 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
             .Some(c) => colorspace(mut p, res, c, 0)?.kind == 2,
             .None => false,
         }
-        pix = if four { cmyk_picture(p.raw_stream(x), inverted(mut p, x)?) } else { decode_picture(p.raw_stream(x)) }
+        pix = if four { cmyk_picture(p.raw_stream(x), inverted(mut p, x)?, if depth == 0 { shrink } else { 1 }) } else { decode_jpeg(p.raw_stream(x), if depth == 0 { shrink } else { 1 }) }
     } else {
         let fax = fl.len() == 1 && (fl[0] == "CCITTFaxDecode" || fl[0] == "CCF")
         let jb = fl.len() == 1 && fl[0] == "JBIG2Decode"
@@ -383,7 +471,9 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
         let data: Vec<u8> = if fax { fax_data(mut p, x, w, h)? } else if jb { jbig2_data(mut p, x, w, h)? } else { p.stream(x)? }
         if data.len() == 0 { return .None }
         let inv = inverted(mut p, x)?
+        let plain = depth == 0 && shrink > 1 && p.get(x, "SMask")? is .None && p.get(x, "Mask")? is .None
         if mask {
+            if plain { return .Some(bits_rgba(w, h, shrink, true, inv, data, fill)) }
             pix = .Some(Pix { w: w.to_i32(), h: h.to_i32(), px: mask_rgba(w, h, inv, data, fill) })
         } else {
             let bpc = p.num_of(x, "BitsPerComponent", 8.0)?.to_u64()
@@ -392,18 +482,22 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
                 .Some(c) => colorspace(mut p, res, c, 0)?,
                 .None => cs_simple(0),
             }
+            if plain && bpc == 1 && cs.kind == 0 { return .Some(bits_rgba(w, h, shrink, false, inv, data, fill)) }
             pix = .Some(Pix { w: w.to_i32(), h: h.to_i32(), px: samples_rgba(cs, w, h, bpc, inv, data) })
         }
     }
     let .Some(out) = pix else { return .None }
     if depth == 0 && !mask {
         if p.get(x, "SMask")? is .Some(s) {
-            if load_image(mut p, res, s, fill, 1)? is .Some(m) { apply_alpha(mut out, m, 0) }
+            if load_image(mut p, res, s, fill, 1, 1)? is .Some(m) { apply_alpha(mut out, m, 0) }
         } else if p.get(x, "Mask")? is .Some(s) {
             if p.kind(s) is .Stream { .. } {
-                if load_image(mut p, res, s, fill, 1)? is .Some(m) { apply_alpha(mut out, m, 3) }
+                if load_image(mut p, res, s, fill, 1, 1)? is .Some(m) { apply_alpha(mut out, m, 3) }
             }
         }
     }
+    // What a scaled decode left over.
+    let left = if w > 0 && out.w > 0 { shrink * out.w.to_u64() / w } else { 1 }
+    if depth == 0 && left >= 2 { return .Some(shrink_pix(out, left)) }
     .Some(out)
 }

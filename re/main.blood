@@ -20,13 +20,15 @@ fn render_cmd(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError,
     let .Some(p) = open_file(args[0])? else { return 3 }
     let t1 = std.sys.Clock.now()
     let cache = Cache.new()
-    let (img, st) = try { render_page(mut p, mut cache, page, zoom)? } catch {
+    let shot = try { render_page(mut p, mut cache, page, zoom)? } catch {
         e => {
             std.sys.Stdio.eprintln(pdf.format_pdf_error(e))
             return 3
         },
     }
     let t2 = std.sys.Clock.now()
+    let img = shot.image()
+    let st = shot.stats
     let line = "pages=${p.pages.len()} size=${img.w}x${img.h} open_ms=${(t1 - t0) / 1_000_000} render_ms=${(t2 - t1) / 1_000_000} glyphs=${st.glyphs} missing=${st.missing} fonts_failed=${st.fonts_failed} images=${st.images} drawn=${st.drawn} shadings=${st.shadings} errors=${st.errors}\n"
     let png = image.png_encode(img)?
     std.sys.Fs.write(args[3], png)?
@@ -84,6 +86,29 @@ fn nav_cmd(args: [str], links: bool) -> u8 needs { std.sys.Host } fails { std.sy
     0
 }
 
+/// Draws `count` pages from `first` `passes` times with one cache, for timing.
+fn bench_cmd(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if args.len() < 5 { return 2 }
+    let .Some(p) = open_file(args[0])? else { return 3 }
+    let first = (std.num.parse_u64(args[1]) ?? 1) - 1
+    let count = std.num.parse_u64(args[2]) ?? 1
+    let zoom = std.num.parse_f64(args[3]) ?? 2.0
+    let passes = std.num.parse_u64(args[4]) ?? 1
+    let cache = Cache.new()
+    let sum: u64 = 0
+    for pass in 0..passes {
+        let t0 = std.sys.Clock.now()
+        for i in 0..count {
+            let n = std.num.min(first + i, p.pages.len() - 1)
+            let got = try render_page(mut p, mut cache, n, zoom)
+            if got is .Ok(shot) { sum += (shot.px[shot.px.len() / 2] & 255).to_u64() }
+        }
+        std.sys.Stdio.eprintln("pass $pass: ${(std.sys.Clock.now() - t0) / 1_000_000} ms for $count pages")
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+    0
+}
+
 fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
     let args = std.os.args()
     if args.len() == 0 {
@@ -92,6 +117,7 @@ fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
     }
     if args[0] == "text" { return text_cmd(args.view_of()[1..], "")? }
     if args[0] == "search" && args.len() >= 4 { return text_cmd(args.view_of()[1..], args[3])? }
+    if args[0] == "bench" { return bench_cmd(args.view_of()[1..])? }
     if args[0] == "outline" { return nav_cmd(args.view_of()[1..], false)? }
     if args[0] == "links" { return nav_cmd(args.view_of()[1..], true)? }
     if args[0] == "render" { return render_cmd(args.view_of()[1..])? }

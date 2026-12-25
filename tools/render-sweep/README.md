@@ -20,3 +20,11 @@ BOOKS=~/Documents/books python3 tools/render-sweep/text_sweep.py 0.1,0.5,0.9
 ```
 
 `text_sweep.py` extracts each sampled page's text with both engines and reports word and character similarity, pages with unmapped characters, and whether searching for words taken from the page finds as many hits as the reference text contains.
+
+## Speed
+
+```sh
+MU=/path/to/mupdf-prefix BLOOD_LIB=blood-out BOOKS=~/Documents/books python3 tools/render-sweep/bench.py
+```
+
+`bench.py` links both engines into one process and draws 20 consecutive pages of every book at 2x, twice, with each document held open. Use this for speed; the sweeps start a process per page and only say whether the output is right. `re bench FILE FIRST COUNT ZOOM PASSES` does the same for one book and is what `blood profile re.main -- bench ...` runs.

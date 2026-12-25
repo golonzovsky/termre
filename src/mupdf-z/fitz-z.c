@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <time.h>
 
-// The Blood engine draws pages when RE_ENGINE=blood; mupdf still does everything else.
+// The Blood engine does the work unless RE_ENGINE=mupdf; mupdf still opens the file and is the fallback.
 static pthread_mutex_t re_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { fz_document *doc; uint64_t handle; } re_docs[8];
 static int re_next;
@@ -19,7 +19,7 @@ static int re_enabled(void) {
   static int on = -1;
   if (on < 0) {
     const char *e = getenv("RE_ENGINE");
-    on = e && !strcmp(e, "blood");
+    on = !(e && !strcmp(e, "mupdf"));
   }
   return on;
 }

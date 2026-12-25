@@ -41,11 +41,14 @@ pub struct Cache {
     glyph_ids: Map<u64, u64>
     glyph_paths: Vec<gfx.Path>
     image_ids: Map<u32, gfx.Image>
+    /// How far each kept picture was shrunk.
+    image_shrink: Map<u32, u64>
     image_px: u64
+    glyphs: ras.Cache
 }
 
 pub fn Cache.new() -> Cache {
-    Cache { store: ras.Store.new(), fonts: [], font_ids: Map.new(), glyph_ids: Map.new(), glyph_paths: [], image_ids: Map.new(), image_px: 0 }
+    Cache { store: ras.Store.new(), fonts: [], font_ids: Map.new(), glyph_ids: Map.new(), glyph_paths: [], image_ids: Map.new(), image_shrink: Map.new(), image_px: 0, glyphs: ras.Cache.new() }
 }
 
 /// Lets go of decoded pictures once they add up to more than about a hundred megabytes.
@@ -53,6 +56,7 @@ fn Cache.trim(mut c: Cache) {
     if c.image_px > 24_000_000 {
         c.store.drop_images()
         c.image_ids = Map.new()
+        c.image_shrink = Map.new()
         c.image_px = 0
     }
 }
@@ -81,6 +85,8 @@ pub struct Interp {
     chars: Vec<Ch>
     cps: Vec<u32>
     marks: Vec<Mark>
+    run_ids: Vec<u16>
+    run_xy: Vec<f32>
 }
 
 const ID6: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -203,6 +209,8 @@ pub fn Interp.new(w: i32, h: i32) -> Interp {
         chars: [],
         cps: [],
         marks: [],
+        run_ids: [],
+        run_xy: [],
     }
 }
 
@@ -272,6 +280,14 @@ fn Interp.set_font(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str
     let .Some(f) = p.get(fonts, name)? else { return }
     let font = load_font(mut p, f)?
     if font.loaded is .None && !font.type3 && font.t1 is .None { it.stats.fonts_failed += 1 }
+    if font.loaded is .Some(l) {
+        if l.face.units_per_em.to_f32() == font.units {
+            let id = (it.cache.fonts.len() + 1).to_u32()
+            let file = it.cache.store.add_font(l.face.clone())
+            it.cache.store.give_face(gfx.Face { id }, file, [])
+            font.gface = id
+        }
+    }
     it.cache.fonts.push(move font)
     let i = it.cache.fonts.len() - 1
     if num != 0 { it.cache.font_ids.insert(num, i) }
@@ -321,6 +337,12 @@ fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails {
     let composite = it.cache.fonts[fi].composite
     let units = it.cache.fonts[fi].units
     let fs = it.gs.fs
+    let gface = it.cache.fonts[fi].gface
+    let batch = it.draw && gface != 0 && it.gs.tr == 0 && fs > 0.0 && it.gs.th > 0.0 && it.gs.fill_pat < 0
+    let start = it.tm
+    let along: f64 = 0.0
+    it.run_ids.clear()
+    it.run_xy.clear()
     let i: u64 = 0
     while i < s.len() {
         let code: u32 = s[i].to_u32()
@@ -370,6 +392,11 @@ fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails {
                     it.stats.glyphs += 1
                 }
             }
+        } else if batch && gid != 0 && gid < 65536 {
+            it.run_ids.push(gid.to_u16())
+            it.run_xy.push(along.to_f32())
+            it.run_xy.push(0.0)
+            it.stats.glyphs += 1
         } else if it.draw && it.gs.tr != 3 && it.gs.tr != 7 {
             match it.glyph_path(fi, gid) {
                 .Some(gi) => {
@@ -390,7 +417,17 @@ fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails {
             }
         }
         let sp = if !composite && code == 32 { it.gs.tw } else { 0.0 }
-        it.tm = mul6([1.0, 0.0, 0.0, 1.0, (w * fs + it.gs.tc + sp) * it.gs.th, 0.0], it.tm)
+        let step = (w * fs + it.gs.tc + sp) * it.gs.th
+        along += step
+        it.tm = mul6([1.0, 0.0, 0.0, 1.0, step, 0.0], it.tm)
+    }
+    if it.run_ids.len() > 0 {
+        let font = gfx.Font { face: gfx.Face { id: gface }, size: fs.to_f32(), scale_x: it.gs.th.to_f32(), no_curve: 1 }
+        it.canvas.save()
+        it.canvas.concat(css6(start))
+        it.canvas.concat(css6([1.0, 0.0, 0.0, -1.0, 0.0, it.gs.rise]))
+        it.canvas.draw_glyphs(it.run_ids, it.run_xy, 0.0, 0.0, font, it.fill_paint(), it.cache.store)
+        it.canvas.restore(it.cache.store)
     }
 }
 
@@ -407,16 +444,25 @@ fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
         if it.capture { it.note(gfx.Rect.xywh(0.0, 0.0, 1.0, 1.0)) }
         if !it.draw { return }
         let num = p.ref_num(xs, name)
+        let m = it.canvas.matrix()
+        let across = m.map_vector(gfx.Point { x: 1.0, y: 0.0 })
+        let down = m.map_vector(gfx.Point { x: 0.0, y: 1.0 })
+        let dw = std.num.max(1.0f64, std.f32.sqrt(across.x * across.x + across.y * across.y).to_f64())
+        let dh = std.num.max(1.0f64, std.f32.sqrt(down.x * down.x + down.y * down.y).to_f64())
+        let sw = p.num_of(x, "Width", 1.0)?
+        let sh = p.num_of(x, "Height", 1.0)?
+        let shrink = std.num.clamp(std.num.min(sw / dw, sh / dh).to_u64(), 1u64, 64u64)
         if num != 0 {
             if it.cache.image_ids.lookup(num) is .Some(img) {
-                it.blit(img)
-                return
+                if (it.cache.image_shrink.lookup(num) ?? 1) <= shrink {
+                    it.blit(img)
+                    return
+                }
             }
         }
-        match load_image(mut p, res, x, it.gs.fill, 0)? {
+        match load_image(mut p, res, x, it.gs.fill, 0, shrink)? {
             .Some(pix) => {
                 let img = it.cache.store.image(pix.w, pix.h, false, pix.px)
-                it.cache.store.make_mipmaps(img)
                 let stencil = match p.get(x, "ImageMask")? {
                     .Some(v) => p.kind(v) is .Bool(true),
                     .None => false,
@@ -424,6 +470,7 @@ fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
                 let keep = num != 0 && !stencil
                 if keep {
                     it.cache.image_ids.insert(num, img)
+                    it.cache.image_shrink.insert(num, shrink)
                     it.cache.image_px += img.w.to_u64() * img.h.to_u64()
                 }
                 it.blit(img)
@@ -504,7 +551,7 @@ fn Interp.blit(mut it: Interp, img: gfx.Image) {
     it.stats.drawn += 1
     it.canvas.save()
     it.canvas.concat(gfx.Matrix.css([1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0]))
-    it.canvas.draw_image(img, r, r, gfx.MIPMAP, false, gfx.Paint { blend: it.gs.blend, ..gfx.Paint.fill(gfx.Color { r: 1.0, g: 1.0, b: 1.0, a: it.gs.fill.a }) }, it.cache.store)
+    it.canvas.draw_image(img, r, r, gfx.LINEAR, false, gfx.Paint { blend: it.gs.blend, ..gfx.Paint.fill(gfx.Color { r: 1.0, g: 1.0, b: 1.0, a: it.gs.fill.a }) }, it.cache.store)
     it.canvas.restore(it.cache.store)
 }
 
@@ -580,7 +627,6 @@ fn Interp.inline_image(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, args:
         match decode_picture(raw) {
             .Some(pix) => {
                 let img = it.cache.store.image(pix.w, pix.h, false, pix.px)
-                it.cache.store.make_mipmaps(img)
                 it.blit(img)
                 it.cache.store.free_image(img)
             },
@@ -597,7 +643,6 @@ fn Interp.inline_image(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, args:
     }
     px = if mask { mask_rgba(w, h, inv, data, it.gs.fill) } else { samples_rgba(cs, w, h, bpc, inv, data) }
     let img = it.cache.store.image(w.to_i32(), h.to_i32(), false, px)
-    it.cache.store.make_mipmaps(img)
     it.blit(img)
     it.cache.store.free_image(img)
 }
@@ -862,12 +907,32 @@ fn Interp.annots(mut it: Interp, mut p: Pdf, page: Page) needs { std.sys.Fs } fa
     }
 }
 
-pub fn render_page(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64) -> (image.Image, Stats) needs { std.sys.Fs } fails { pdf.Error } {
+/// A drawn page: one word per pixel, red in the low byte, every pixel opaque.
+pub struct Shot {
+    w: u32
+    h: u32
+    px: Vec<u32>
+    stats: Stats
+}
+
+/// The pixels as red, green, blue, alpha bytes.
+pub fn Shot.image(s: Shot) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity(s.px.len() * 4)
+    for v in s.px {
+        out.push((v & 255).to_u8())
+        out.push(((v >> 8) & 255).to_u8())
+        out.push(((v >> 16) & 255).to_u8())
+        out.push(255)
+    }
+    image.Image { w: s.w, h: s.h, pixels: out }
+}
+
+pub fn render_page(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64) -> Shot needs { std.sys.Fs } fails { pdf.Error } {
     render_region(mut p, mut cache, n, zoom, 0, 0, 0, 0)?
 }
 
 /// Page `n` at `zoom`, or the `w` by `h` pixels of it whose top left is at `x`, `y`; a `w` of 0 means the whole page.
-pub fn render_region(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64, x: i32, y: i32, w: i32, h: i32) -> (image.Image, Stats) needs { std.sys.Fs } fails { pdf.Error } {
+pub fn render_region(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64, x: i32, y: i32, w: i32, h: i32) -> Shot needs { std.sys.Fs } fails { pdf.Error } {
     let page = p.page(n)?
     let w0 = (page.x1 - page.x0) * zoom
     let h0 = (page.y1 - page.y0) * zoom
@@ -882,7 +947,9 @@ pub fn render_region(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64, x: i32, y:
     if w > 0 { base = mul6(base, [1.0, 0.0, 0.0, 1.0, -x.to_f64(), -y.to_f64()]) }
     let it = Interp.new(cw, ch)
     std.mem.swap(mut cache, mut it.cache)
+    it.canvas.swap_cache(mut it.cache.glyphs)
     defer {
+        it.canvas.swap_cache(mut it.cache.glyphs)
         it.cache.trim()
         std.mem.swap(mut cache, mut it.cache)
     }
@@ -895,8 +962,7 @@ pub fn render_region(mut p: Pdf, mut cache: Cache, n: u64, zoom: f64, x: i32, y:
         it.canvas.restore(it.cache.store)
     }
     it.annots(mut p, page)?
-    let px = it.canvas.pixels(0, 0, cw, ch)
-    (image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: px }, it.stats)
+    Shot { w: cw.to_u32(), h: ch.to_u32(), px: it.canvas.take_words(), stats: it.stats }
 }
 
 /// The text of page `n`, in points with the origin at the page's top left.

@@ -22,6 +22,17 @@ fn Open.read(mut state: Open, page: u32) -> bool needs { std.sys.Fs } {
     }
 }
 
+fn put_rgb(px: [u32], mut out: [u8]) {
+    if out.len() < px.len() * 3 { return }
+    let at: u64 = 0
+    for v in px {
+        out[at] = (v & 255).to_u8()
+        out[at + 1] = ((v >> 8) & 255).to_u8()
+        out[at + 2] = ((v >> 16) & 255).to_u8()
+        at += 3
+    }
+}
+
 fn put_text(s: str, mut out: [u8]) -> i64 {
     if s.len() > out.len() { return -s.len().to_i64() }
     for i in 0..s.len() { out[i] = s.byte(i) }
@@ -112,17 +123,12 @@ pub fn c_render(handle: u64, page: u32, zoom: f32, mut out: [u8], mut dims: [i32
     if page.to_u64() >= state.doc.pages.len() || dims.len() < 2 { return 0 }
     provide { std.sys.Host } {
         let got = try render_page(mut state.doc, mut state.cache, page.to_u64(), zoom.to_f64())
-        let .Ok(pair) = got else { return 0 }
-        let (img, _) = pair
-        dims[0] = img.w.to_i32()
-        dims[1] = img.h.to_i32()
-        let n = img.w.to_u64() * img.h.to_u64()
+        let .Ok(shot) = got else { return 0 }
+        dims[0] = shot.w.to_i32()
+        dims[1] = shot.h.to_i32()
+        let n = shot.px.len()
         if out.len() < n * 3 { return -(n * 3).to_i64() }
-        for i in 0..n {
-            out[i * 3] = img.pixels[i * 4]
-            out[i * 3 + 1] = img.pixels[i * 4 + 1]
-            out[i * 3 + 2] = img.pixels[i * 4 + 2]
-        }
+        put_rgb(shot.px, mut out)
         (n * 3).to_i64()
     }
 }
@@ -139,13 +145,9 @@ pub fn c_render_region(handle: u64, page: u32, zoom: f32, x: i32, y: i32, w: i32
     if page.to_u64() >= state.doc.pages.len() { return 0 }
     provide { std.sys.Host } {
         let got = try render_region(mut state.doc, mut state.cache, page.to_u64(), zoom.to_f64(), x, y, w, h)
-        let .Ok(pair) = got else { return 0 }
-        let (img, _) = pair
-        for i in 0..n {
-            out[i * 3] = img.pixels[i * 4]
-            out[i * 3 + 1] = img.pixels[i * 4 + 1]
-            out[i * 3 + 2] = img.pixels[i * 4 + 2]
-        }
+        let .Ok(shot) = got else { return 0 }
+        if shot.px.len() != n { return 0 }
+        put_rgb(shot.px, mut out)
         (n * 3).to_i64()
     }
 }
@@ -218,18 +220,17 @@ pub fn c_content_bounds(handle: u64, page: u32, mut out: [f32]) -> bool {
     if out.len() < 4 || page.to_u64() >= state.doc.pages.len() { return false }
     provide { std.sys.Host } {
         let got = try render_page(mut state.doc, mut state.cache, page.to_u64(), 1.0)
-        let .Ok(pair) = got else { return false }
-        let (img, _) = pair
-        let w = img.w.to_u64()
-        let h = img.h.to_u64()
+        let .Ok(shot) = got else { return false }
+        let w = shot.w.to_u64()
+        let h = shot.h.to_u64()
         let x0 = w
         let y0 = h
         let x1: u64 = 0
         let y1: u64 = 0
         for y in 0..h {
             for x in 0..w {
-                let i = (y * w + x) * 4
-                if img.pixels[i] < 250 || img.pixels[i + 1] < 250 || img.pixels[i + 2] < 250 {
+                let v = shot.px[y * w + x]
+                if (v & 255) < 250 || ((v >> 8) & 255) < 250 || ((v >> 16) & 255) < 250 {
                     if x < x0 { x0 = x }
                     if x + 1 > x1 { x1 = x + 1 }
                     if y < y0 { y0 = y }
