@@ -65,10 +65,11 @@ priv fn fax_peek(d: [u8], pos: u64) -> u64 {
 }
 
 /// Make-up codes and their terminating code. On a bad or overlong run `ok` turns false and the valid part is returned.
-priv fn fax_run(d: [u8], t: Vec<u16>, mut pos: u64, room: u64, mut ok: bool) -> u64 {
+priv fn fax_run(d: [u8], white: Vec<u16>, black: Vec<u16>, dark: bool, mut pos: u64, room: u64, mut ok: bool) -> u64 {
     let total: u64 = 0
     loop {
-        let e = t[fax_peek(d, pos)].to_u64()
+        let k = fax_peek(d, pos)
+        let e = (if dark { black[k] } else { white[k] }).to_u64()
         let r = e >> 4
         if e == 0 || total + r > room {
             ok = false
@@ -164,7 +165,7 @@ pub fn ccitt_decode(d: [u8], p: CcittParams) -> Vec<u8> {
             }
             if w >> 1 == 1 { break }
             if !two_d {
-                a0 += fax_run(d, if dark { black } else { white }, mut pos, cols - a0, mut ok)
+                a0 += fax_run(d, white, black, dark, mut pos, cols - a0, mut ok)
                 fax_turn(mut cur, a0)
                 if !ok { break }
                 continue
@@ -177,10 +178,10 @@ pub fn ccitt_decode(d: [u8], p: CcittParams) -> Vec<u8> {
             pos += e & 15
             let mode = e >> 4
             if mode == FAX_HORIZ {
-                a0 += fax_run(d, if dark { black } else { white }, mut pos, cols - a0, mut ok)
+                a0 += fax_run(d, white, black, dark, mut pos, cols - a0, mut ok)
                 fax_turn(mut cur, a0)
                 if !ok { break }
-                a0 += fax_run(d, if dark { white } else { black }, mut pos, cols - a0, mut ok)
+                a0 += fax_run(d, white, black, !dark, mut pos, cols - a0, mut ok)
                 fax_turn(mut cur, a0)
                 if !ok { break }
                 begun = true

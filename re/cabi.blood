@@ -33,14 +33,30 @@ fn Open.read(mut state: Open, page: u32) -> bool needs { std.sys.Fs } {
 }
 
 fn put_rgb(s: Shot, mut out: [u8]) {
-    if out.len() < s.w.to_u64() * s.h.to_u64() * 3 { return }
-    let at: u64 = 0
-    for j in 0..s.h.to_u64() {
-        for v in s.row(j) {
-            out[at] = (v & 255).to_u8()
-            out[at + 1] = ((v >> 8) & 255).to_u8()
-            out[at + 2] = ((v >> 16) & 255).to_u8()
-            at += 3
+    let w = s.w.to_u64()
+    let h = s.h.to_u64()
+    if out.len() < w * h * 3 { return }
+    for j in 0..h {
+        let row = s.row(j)
+        let base = j * w * 3
+        let i: u64 = 0
+        // Eight pixels are 24 bytes: three whole words.
+        while i + 8 <= w {
+            let p = row[i..(i + 8)]
+            let a = p[2].to_u64() & 0xff_ffff
+            let b = p[5].to_u64() & 0xff_ffff
+            let at = base + i * 3
+            std.bytes.store_u64_le_slice(mut out, at, p[0].to_u64() & 0xff_ffff | (p[1].to_u64() & 0xff_ffff) << 24 | a << 48)
+            std.bytes.store_u64_le_slice(mut out, at + 8, a >> 16 | (p[3].to_u64() & 0xff_ffff) << 8 | (p[4].to_u64() & 0xff_ffff) << 32 | b << 56)
+            std.bytes.store_u64_le_slice(mut out, at + 16, b >> 8 | (p[6].to_u64() & 0xff_ffff) << 16 | (p[7].to_u64() & 0xff_ffff) << 40)
+            i += 8
+        }
+        while i < w {
+            let v = row[i]
+            out[base + i * 3] = (v & 255).to_u8()
+            out[base + i * 3 + 1] = ((v >> 8) & 255).to_u8()
+            out[base + i * 3 + 2] = ((v >> 16) & 255).to_u8()
+            i += 1
         }
     }
 }

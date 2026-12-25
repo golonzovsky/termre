@@ -1,0 +1,21 @@
+namespace re
+
+test "rows go out as three bytes a pixel, whatever the width" {
+    for w in [1u64, 7, 8, 9, 16, 21] {
+        let h: u64 = 3
+        let m: u64 = 2
+        let px: Vec<u32> = []
+        for i in 0..((w + 2 * m) * (h + 2 * m)) { px.push((i * 2654435761 % 4294967296).to_u32()) }
+        let shot = Shot { w: w.to_u32(), h: h.to_u32(), px, stats: Stats {}, margin: m.to_u32() }
+        let out: Vec<u8> = Vec.filled(w * h * 3 + 2, 0xAAu8)
+        put_rgb(shot, mut out[0..(w * h * 3)])
+        for j in 0..h {
+            let row = shot.row(j)
+            for i in 0..w {
+                let at = (j * w + i) * 3
+                assert out[at].to_u32() == row[i] & 255 && out[at + 1].to_u32() == row[i] >> 8 & 255 && out[at + 2].to_u32() == row[i] >> 16 & 255
+            }
+        }
+        assert out[w * h * 3] == 0xAA && out[w * h * 3 + 1] == 0xAA
+    }
+}

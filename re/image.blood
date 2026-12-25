@@ -13,10 +13,13 @@ pub struct Cs {
     has_fn: bool = false
 }
 
+/// A decoded picture: a word a pixel, red in the low byte, alpha in the top one and multiplied into the colours.
 pub struct Pix {
     w: i32
     h: i32
-    px: Vec<u8>
+    px: Vec<u32>
+    /// Whether every alpha is 255.
+    opaque: bool = true
 }
 
 pub fn cs_simple(kind: u8) -> Cs {
@@ -105,11 +108,8 @@ fn at_or(d: [u8], i: u64) -> u32 {
     if i < d.len() { d[i].to_u32() } else { 0 }
 }
 
-fn push_cmyk(mut out: Vec<u8>, c: u32, m: u32, y: u32, k: u32) {
-    out.push((255 - std.num.min(255u32, c + k)).to_u8())
-    out.push((255 - std.num.min(255u32, m + k)).to_u8())
-    out.push((255 - std.num.min(255u32, y + k)).to_u8())
-    out.push(255)
+fn cmyk_word(c: u32, m: u32, y: u32, k: u32) -> u32 {
+    (255 - std.num.min(255u32, c + k)) | (255 - std.num.min(255u32, m + k)) << 8 | (255 - std.num.min(255u32, y + k)) << 16 | 0xff00_0000
 }
 
 /// One pixel's colour, packed as blue, green, red from the top byte down to red in the low one.
@@ -140,76 +140,162 @@ fn rgb_of(cs: Cs, comp: [u32], invert: bool) -> u32 {
     g | g << 8 | g << 16
 }
 
-/// Samples as red, green, blue, alpha bytes, averaged over `f` by `f` blocks when `f` is more than 1.
+/// The 256 colours of one 8-bit component: an indexed space's table, or grey.
+fn palette(cs: Cs, invert: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(256, 0)
+    for i in 0..256u32 { out[i.to_u64()] = rgb_of(cs, [i, i, i, i], invert) | 0xff00_0000 }
+    out
+}
+
+/// One row of `count` pixels of 8-bit components as opaque words.
+fn row_words(cs: Cs, pal: [u32], invert: bool, d: [u8], count: u64, mut out: [u32]) {
+    let n = cs.n
+    if cs.kind == 0 || cs.kind == 3 || cs.kind == 5 {
+        for x in 0..count { out[x] = pal[d[x * n].to_u64()] }
+    } else if cs.kind == 1 {
+        for x in 0..count { out[x] = d[x * 3].to_u32() | d[x * 3 + 1].to_u32() << 8 | d[x * 3 + 2].to_u32() << 16 | 0xff00_0000 }
+    } else if cs.kind == 2 {
+        for x in 0..count {
+            let k = d[x * 4 + 3].to_u32()
+            out[x] = (255 - std.num.min(255u32, d[x * 4].to_u32() + k)) | (255 - std.num.min(255u32, d[x * 4 + 1].to_u32() + k)) << 8 | (255 - std.num.min(255u32, d[x * 4 + 2].to_u32() + k)) << 16 | 0xff00_0000
+        }
+    } else {
+        for x in 0..count {
+            let m: u32 = 0
+            for c in 0..n { m = std.num.max(m, d[x * n + c].to_u32()) }
+            out[x] = pal[255 - m.to_u64()]
+        }
+    }
+}
+
+/// One row of `count` pixels of any depth as opaque words; samples past the end of `d` read as 0.
+fn row_words_any(cs: Cs, bpc: u64, invert: bool, d: [u8], base: u64, count: u64, mut comp: Vec<u32>, mut out: [u32]) {
+    let n = cs.n
+    let top: u32 = if bpc < 8 { (1u32 << bpc.to_u32()) - 1 } else { 255 }
+    let step = if bpc == 16 { 2u64 } else { 1u64 }
+    for x in 0..count {
+        for c in 0..n {
+            let i = x * n + c
+            if bpc >= 8 { comp[c] = at_or(d, base + i * step) }
+            else {
+                let bit = i * bpc
+                let sh = (8 - bpc - (bit % 8)).to_u32()
+                let raw = (at_or(d, base + bit / 8) >> sh) & top
+                comp[c] = if cs.kind == 3 { raw } else { raw * 255 / top }
+            }
+        }
+        out[x] = rgb_of(cs, comp, invert) | 0xff00_0000
+    }
+}
+
+/// One row of `count` one-bit pixels of a one-component space as opaque words.
+fn row_words_bits(c0: u32, c1: u32, d: [u8], count: u64, mut out: [u32]) {
+    let x: u64 = 0
+    for v in d {
+        if x + 8 > count { break }
+        for bit in 0..8u64 { out[x + bit] = if (v >> (7 - bit).to_u8()) & 1 != 0 { c1 } else { c0 } }
+        x += 8
+    }
+    while x < count {
+        out[x] = if (d[x / 8] >> (7 - x % 8).to_u8()) & 1 != 0 { c1 } else { c0 }
+        x += 1
+    }
+}
+
+/// Samples as opaque pixels, averaged over `f` by `f` blocks when `f` is more than 1.
 pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8], f: u64) -> Pix {
     let n = cs.n
     let ow = if f > 1 { w / f } else { w }
     let oh = if f > 1 { h / f } else { h }
     if ow == 0 || oh == 0 { return samples_rgba(cs, w, h, bpc, invert, d, 1) }
-    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    let out: Vec<u32> = Vec.filled(ow * oh, 0xff00_0000)
     let row = (w * n * bpc + 7) / 8
-    let comp: Vec<u32> = Vec.filled(n, 0)
-    let top: u32 = if bpc < 8 { (1u32 << bpc.to_u32()) - 1 } else { 255 }
+    let used = ow * f
+    let comp: Vec<u32> = Vec.filled(std.num.max(n, 4u64), 0)
+    let pal: Vec<u32> = if bpc == 8 && n > 0 && cs.kind != 1 && cs.kind != 2 { palette(cs, invert) } else { [] }
+    let two = bpc == 1 && n == 1
+    let c0: u32 = if two { rgb_of(cs, [0u32], invert) | 0xff00_0000 } else { 0 }
+    let c1: u32 = if two { rgb_of(cs, [if cs.kind == 3 { 1u32 } else { 255u32 }], invert) | 0xff00_0000 } else { 0 }
+    let line: Vec<u32> = Vec.filled(if f > 1 { used } else { 0 }, 0)
     let sums: Vec<u32> = Vec.filled(if f > 1 { ow * 3 } else { 0 }, 0)
     let full = (f * f).to_u32()
-    let step = if bpc == 16 { 2u64 } else { 1u64 }
     for oy in 0..oh {
         if f > 1 { for k in 0..(ow * 3) { sums[k] = 0 } }
         for y in (oy * f)..(oy * f + f) {
             let base = y * row
-            for x in 0..(ow * f) {
-                for c in 0..n {
-                    let i = x * n + c
-                    if bpc >= 8 { comp[c] = at_or(d, base + i * step) }
-                    else {
-                        let bit = i * bpc
-                        let sh = (8 - bpc - (bit % 8)).to_u32()
-                        let raw = (at_or(d, base + bit / 8) >> sh) & top
-                        comp[c] = if cs.kind == 3 { raw } else { raw * 255 / top }
-                    }
+            let whole = base + row <= d.len()
+            if f == 1 {
+                let to = out.slice_mut(oy * ow, (oy + 1) * ow)
+                if whole && bpc == 8 && n > 0 { row_words(cs, pal, invert, d[base..(base + row)], used, mut to) }
+                else if whole && two { row_words_bits(c0, c1, d[base..(base + row)], used, mut to) }
+                else { row_words_any(cs, bpc, invert, d, base, used, mut comp, mut to) }
+                continue
+            }
+            if whole && bpc == 8 && n > 0 { row_words(cs, pal, invert, d[base..(base + row)], used, mut line[..]) }
+            else if whole && two { row_words_bits(c0, c1, d[base..(base + row)], used, mut line[..]) }
+            else { row_words_any(cs, bpc, invert, d, base, used, mut comp, mut line[..]) }
+            let at: u64 = 0
+            for k in 0..ow {
+                let r: u32 = 0
+                let g: u32 = 0
+                let b: u32 = 0
+                for _ in 0..f {
+                    let v = line[at]
+                    r += v & 255
+                    g += (v >> 8) & 255
+                    b += (v >> 16) & 255
+                    at += 1
                 }
-                let v = rgb_of(cs, comp, invert)
-                if f > 1 {
-                    let k = (x / f) * 3
-                    sums[k] += v & 255
-                    sums[k + 1] += (v >> 8) & 255
-                    sums[k + 2] += (v >> 16) & 255
-                } else {
-                    out.push((v & 255).to_u8())
-                    out.push(((v >> 8) & 255).to_u8())
-                    out.push(((v >> 16) & 255).to_u8())
-                    out.push(255)
-                }
+                sums[k * 3] += r
+                sums[k * 3 + 1] += g
+                sums[k * 3 + 2] += b
             }
         }
         if f > 1 {
-            for k in 0..ow {
-                out.push((sums[k * 3] / full).to_u8())
-                out.push((sums[k * 3 + 1] / full).to_u8())
-                out.push((sums[k * 3 + 2] / full).to_u8())
-                out.push(255)
-            }
+            let to = out.slice_mut(oy * ow, (oy + 1) * ow)
+            for k in 0..ow { to[k] = sums[k * 3] / full | (sums[k * 3 + 1] / full) << 8 | (sums[k * 3 + 2] / full) << 16 | 0xff00_0000 }
         }
     }
     Pix { w: ow.to_i32(), h: oh.to_i32(), px: out }
 }
 
-pub fn mask_rgba(w: u64, h: u64, invert: bool, d: [u8], fill: gfx.Color) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+/// The opaque colour `v` seen through alpha `a`.
+@inline
+fn faded(v: u32, a: u32) -> u32 {
+    let rb = (v & 0x00ff_00ff) * a + 0x0080_0080
+    let g = ((v >> 8) & 255) * a + 0x80
+    ((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff | ((g + (g >> 8)) >> 8) << 8 | a << 24
+}
+
+/// `c` as a word without alpha, red in the low byte.
+fn fill_word(c: gfx.Color) -> u32 {
+    (c.r * 255.0 + 0.5).to_u32() & 255 | ((c.g * 255.0 + 0.5).to_u32() & 255) << 8 | ((c.b * 255.0 + 0.5).to_u32() & 255) << 16
+}
+
+/// A stencil in `fill`: a clear bit is ink unless `invert`.
+pub fn mask_rgba(w: u64, h: u64, invert: bool, d: [u8], fill: gfx.Color) -> Pix {
+    let out: Vec<u32> = Vec.filled(w * h, 0)
     let row = (w + 7) / 8
-    let r = (fill.r * 255.0 + 0.5).to_u8()
-    let g = (fill.g * 255.0 + 0.5).to_u8()
-    let b = (fill.b * 255.0 + 0.5).to_u8()
+    let ink = fill_word(fill) | 0xff00_0000
+    let blank: u8 = if invert { 0 } else { 255 }
     for y in 0..h {
-        for x in 0..w {
-            let bit = (at_or(d, y * row + x / 8) >> (7 - (x % 8)).to_u32()) & 1
-            out.push(r)
-            out.push(g)
-            out.push(b)
-            out.push(if (bit == 0) != invert { 255 } else { 0 })
+        let base = y * row
+        if base + row > d.len() {
+            // What is missing reads as clear bits.
+            for x in 0..w { if ((at_or(d, base + x / 8) >> (7 - (x % 8)).to_u32()) & 1 == 0) != invert { out[y * w + x] = ink } }
+            continue
+        }
+        let line = d[base..(base + row)]
+        let to = out.slice_mut(y * w, (y + 1) * w)
+        for bx in 0..row {
+            let v = line[bx]
+            if v == blank { continue }
+            let on = if invert { v } else { ~v }
+            let x = bx * 8
+            for bit in 0..std.num.min(8u64, w - x) { if (on >> (7 - bit).to_u8()) & 1 != 0 { to[x + bit] = ink } }
         }
     }
-    out
+    Pix { w: w.to_i32(), h: h.to_i32(), px: out, opaque: false }
 }
 
 fn filter_names(mut p: Pdf, x: pdf.ObjId) -> Vec<str> fails { pdf.Error } {
@@ -264,9 +350,17 @@ fn jbig2_data(mut p: Pdf, x: pdf.ObjId, w: u64, h: u64) -> Vec<u8> fails { pdf.E
     jbig2_decode(p.raw_stream(x), globals, w, h)
 }
 
+/// Red, green, blue, alpha bytes as opaque words.
+fn opaque_words(d: [u8], n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(n, 0xff00_0000)
+    if d.len() < n * 4 { return out }
+    for i in 0..n { out[i] = std.bytes.load_u32_le(d, i * 4) | 0xff00_0000 }
+    out
+}
+
 fn decode_picture(bytes: [u8]) -> Option<Pix> {
     let img = try { image.decode(bytes, image.Caps.default())? } catch { _ => return .None }
-    .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: img.pixels })
+    .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: opaque_words(img.pixels, img.w.to_u64() * img.h.to_u64()) })
 }
 
 /// A JPEG decoded at an eighth, quarter or half of its size when it will be drawn at most that large.
@@ -274,7 +368,7 @@ fn decode_jpeg(bytes: [u8], shrink: u64) -> Option<Pix> {
     let scale: u32 = if shrink >= 8 { 1 } else if shrink >= 4 { 2 } else if shrink >= 2 { 4 } else { 8 }
     if scale == 8 { return decode_picture(bytes) }
     let img = try { image.jpeg_decode(bytes, image.Caps.default(), scale)? } catch { _ => return decode_picture(bytes) }
-    .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: img.pixels })
+    .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: opaque_words(img.pixels, img.w.to_u64() * img.h.to_u64()) })
 }
 
 /// One-bit samples averaged over `f` by `f` blocks: a stencil in `fill` when `mask`, else grey. A clear bit is ink
@@ -283,77 +377,98 @@ pub fn bits_rgba(w: u64, h: u64, f: u64, mask: bool, invert: bool, d: [u8], fill
     let ow = (w + f - 1) / f
     let oh = (h + f - 1) / f
     let row = (w + 7) / 8
-    let blank: u8 = if invert { 0 } else { 255 }
-    let sums: Vec<u32> = Vec.filled(ow, 0)
-    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
-    let r = (fill.r * 255.0 + 0.5).to_u8()
-    let g = (fill.g * 255.0 + 0.5).to_u8()
-    let b = (fill.b * 255.0 + 0.5).to_u8()
+    // Room for the columns a whole last byte would reach.
+    let sums: Vec<u32> = Vec.filled(ow + 8, 0)
+    let out: Vec<u32> = Vec.filled(ow * oh, 0)
     let full = (f * f).to_u32()
+    let ink = fill_word(fill)
+    let shade: Vec<u32> = Vec.filled(full.to_u64() + 1, 0)
+    for k in 0..(full + 1) {
+        let a = k * 255 / full
+        shade[k.to_u64()] = if mask { faded(ink, a) } else { (255 - a) * 0x01_0101 | 0xff00_0000 }
+    }
+    let tail: u8 = if w % 8 == 0 { 255 } else { (0xff00u32 >> (w % 8).to_u32()).to_u8() }
     for oy in 0..oh {
         for k in 0..ow { sums[k] = 0 }
         for y in (oy * f)..std.num.min(h, (oy + 1) * f) {
             let base = y * row
             if base + row > d.len() { break }
             let line = d[base..(base + row)]
+            // Column and place in it of the first bit of the byte, kept without dividing.
+            let col: u64 = 0
+            let rest: u64 = 0
             for bx in 0..row {
-                let v = line[bx]
-                if v == blank { continue }
-                let ink = if invert { v } else { ~v }
-                for bit in 0..8u64 {
-                    let x = bx * 8 + bit
-                    if x >= w { break }
-                    if ((ink >> (7 - bit).to_u8()) & 1) != 0 { sums[x / f] += 1 }
+                let v = if invert { line[bx] } else { ~line[bx] }
+                if bx + 1 == row { v &= tail }
+                if v != 0 {
+                    if f == 2 {
+                        let pairs = (v & 0x55) + ((v >> 1) & 0x55)
+                        sums[bx * 4] += (pairs >> 6).to_u32()
+                        sums[bx * 4 + 1] += ((pairs >> 4) & 3).to_u32()
+                        sums[bx * 4 + 2] += ((pairs >> 2) & 3).to_u32()
+                        sums[bx * 4 + 3] += (pairs & 3).to_u32()
+                    } else if f == 4 {
+                        sums[bx * 2] += std.u8.popcount(v >> 4).to_u32()
+                        sums[bx * 2 + 1] += std.u8.popcount(v & 15).to_u32()
+                    } else if f == 8 {
+                        sums[bx] += std.u8.popcount(v).to_u32()
+                    } else {
+                        let k = col
+                        let r = rest
+                        for bit in 0..8u64 {
+                            sums[k] += ((v >> (7 - bit).to_u8()) & 1).to_u32()
+                            r += 1
+                            if r == f {
+                                r = 0
+                                k += 1
+                            }
+                        }
+                    }
+                }
+                rest += 8
+                while rest >= f {
+                    rest -= f
+                    col += 1
                 }
             }
         }
-        for k in 0..ow {
-            let a = (sums[k] * 255 / full).to_u8()
-            if mask {
-                out.push(r)
-                out.push(g)
-                out.push(b)
-                out.push(a)
-            } else {
-                out.push(255 - a)
-                out.push(255 - a)
-                out.push(255 - a)
-                out.push(255)
-            }
-        }
+        let to = out.slice_mut(oy * ow, (oy + 1) * ow)
+        for k in 0..ow { to[k] = shade[sums[k].to_u64()] }
     }
-    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out }
+    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out, opaque: !mask }
 }
 
 /// `p` averaged over `f` by `f` blocks.
 pub fn shrink_pix(p: Pix, f: u64) -> Pix {
     let w = p.w.to_u64()
     let h = p.h.to_u64()
-    if f < 2 || w < f || h < f { return Pix { w: p.w, h: p.h, px: p.px.clone() } }
+    if f < 2 || w < f || h < f { return Pix { w: p.w, h: p.h, px: p.px.clone(), opaque: p.opaque } }
     let ow = w / f
     let oh = h / f
-    let out: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    let out: Vec<u32> = Vec.filled(ow * oh, 0)
     let sums: Vec<u32> = Vec.filled(ow * 4, 0)
     let full = (f * f).to_u32()
     let src = p.px.view_of()
     for oy in 0..oh {
         for k in 0..(ow * 4) { sums[k] = 0 }
         for y in (oy * f)..((oy + 1) * f) {
-            let line = src[(y * w * 4)..((y * w + ow * f) * 4)]
+            let line = src[(y * w)..(y * w + ow * f)]
             let at: u64 = 0
             for ox in 0..ow {
                 for _ in 0..f {
-                    sums[ox * 4] += line[at].to_u32()
-                    sums[ox * 4 + 1] += line[at + 1].to_u32()
-                    sums[ox * 4 + 2] += line[at + 2].to_u32()
-                    sums[ox * 4 + 3] += line[at + 3].to_u32()
-                    at += 4
+                    let v = line[at]
+                    sums[ox * 4] += v & 255
+                    sums[ox * 4 + 1] += (v >> 8) & 255
+                    sums[ox * 4 + 2] += (v >> 16) & 255
+                    sums[ox * 4 + 3] += v >> 24
+                    at += 1
                 }
             }
         }
-        for k in 0..(ow * 4) { out.push((sums[k] / full).to_u8()) }
+        let to = out.slice_mut(oy * ow, (oy + 1) * ow)
+        for k in 0..ow { to[k] = sums[k * 4] / full | (sums[k * 4 + 1] / full) << 8 | (sums[k * 4 + 2] / full) << 16 | (sums[k * 4 + 3] / full) << 24 }
     }
-    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out }
+    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out, opaque: p.opaque }
 }
 
 /// `d` with component `only` kept and the others' coefficients zeroed, so they decode to mid grey; `only` 3 keeps the
@@ -431,33 +546,34 @@ fn cmyk_picture(d: [u8], invert: bool, shrink: u64) -> Option<Pix> {
     let .Some(cmy) = decode_jpeg(a, shrink) else { return .None }
     let .Some(kk) = decode_jpeg(b, shrink) else { return .None }
     if cmy.px.len() != kk.px.len() { return .None }
-    let out: Vec<u8> = Vec.with_capacity(cmy.px.len())
-    let i: u64 = 0
-    while i + 3 < cmy.px.len() {
-        let k = std.num.min(255u32, kk.px[i].to_u32() * 2)
-        let c = std.num.min(255u32, cmy.px[i].to_u32() * 2)
-        let m = std.num.min(255u32, cmy.px[i + 1].to_u32() * 2)
-        let y = std.num.min(255u32, cmy.px[i + 2].to_u32() * 2)
-        if invert { push_cmyk(mut out, 255 - c, 255 - m, 255 - y, 255 - k) } else { push_cmyk(mut out, c, m, y, k) }
-        i += 4
+    let out: Vec<u32> = Vec.filled(cmy.px.len(), 0)
+    for i in 0..cmy.px.len() {
+        let v = cmy.px[i]
+        let k = std.num.min(255u32, (kk.px[i] & 255) * 2)
+        let c = std.num.min(255u32, (v & 255) * 2)
+        let m = std.num.min(255u32, ((v >> 8) & 255) * 2)
+        let y = std.num.min(255u32, ((v >> 16) & 255) * 2)
+        out[i] = if invert { cmyk_word(255 - c, 255 - m, 255 - y, 255 - k) } else { cmyk_word(c, m, y, k) }
     }
     .Some(Pix { w: cmy.w, h: cmy.h, px: out })
 }
 
-/// Sets alpha from channel `ch` of `m`, which may have another size.
+/// Sets the alpha of opaque `pix` from channel `ch` of `m`, which may have another size.
 fn apply_alpha(mut pix: Pix, m: Pix, ch: u64) {
     let w = pix.w.to_u64()
     let h = pix.h.to_u64()
     let mw = m.w.to_u64()
     let mh = m.h.to_u64()
     if mw == 0 || mh == 0 { return }
+    let sh = (ch * 8).to_u32()
     for y in 0..h {
         let sy = y * mh / h
         for x in 0..w {
             let sx = x * mw / w
-            pix.px[(y * w + x) * 4 + 3] = m.px[(sy * mw + sx) * 4 + ch]
+            pix.px[y * w + x] = faded(pix.px[y * w + x], (m.px[sy * mw + sx] >> sh) & 255)
         }
     }
+    pix.opaque = false
 }
 
 /// The picture of image `x`; `shrink` says how many of its pixels fall on one drawn pixel, so less can be kept.
@@ -492,7 +608,7 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
         let plain = shrink > 1 && p.get(x, "SMask")? is .None && p.get(x, "Mask")? is .None
         if mask {
             if plain { return .Some(bits_rgba(w, h, shrink, true, inv, data, fill)) }
-            pix = .Some(Pix { w: w.to_i32(), h: h.to_i32(), px: mask_rgba(w, h, inv, data, fill) })
+            pix = .Some(mask_rgba(w, h, inv, data, fill))
         } else {
             let bpc = p.num_of(x, "BitsPerComponent", 8.0)?.to_u64()
             if !(bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16) { return .None }

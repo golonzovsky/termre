@@ -155,6 +155,43 @@ test "flex becomes two curves" {
     assert v == [0.0, 0.0, 10.0, 3.0, 0.0, 11.0, 5.0, 13.0, 10.0, 13.0, 3.0, 15.0, 13.0, 20.0, 11.0, 30.0, 10.0, 4.0]
 }
 
+/// The points glyph `g` draws to once the font has gone through CFF and a font reader.
+priv fn t1_cff_points(t: Type1, g: u32) -> Vec<f32> {
+    let .Some(cff) = t.as_cff([g]) else { return [] }
+    let .Some(face) = ot.Face.from_bytes(cff_as_otf(cff, (t.names.len() + 1).to_u32()), 0) else { return [] }
+    let o = ot.Outline.new()
+    if !face.outline(face.default_instance(), g, mut o) { return [] }
+    o.points.clone()
+}
+
+test "a Type 1 font written as CFF keeps its outlines" {
+    let curves: Vec<u8> = [139, 239, 13, 149, 4, 140, 10]
+    for (dx, dy) in [(149u8, 139u8), (129, 140), (144, 141), (144, 139), (144, 139), (144, 137), (149, 138)] { for b in [dx, dy, 21, 141, 10] { curves.push(b) } }
+    for b in [189u8, 169, 149, 139, 10, 9, 14] { curves.push(b) }
+    let half: Vec<u8> = [139, 239, 13, 140, 141, 12, 12, 139, 21, 247, 192, 6, 251, 150, 7, 9, 14]
+    let t = type1_open(t1_make("", 4, false, [("a", move curves), ("A", t1_square(5)), ("half", move half)]), 0, 0)
+    assert t.ok
+    for g in 1..4u32 {
+        let p = gfx.Path.new()
+        assert t.glyph(g.to_u64() - 1, mut p)
+        let v = p.dump()
+        let want: Vec<f32> = []
+        let i: u64 = 0
+        while i < v.len() {
+            let n: u64 = if v[i] == 3.0 { 6 } else if v[i] == 4.0 { 0 } else { 2 }
+            for k in 0..n { want.push(v[i + 1 + k]) }
+            i += 1 + n
+        }
+        assert want.len() >= 6
+        let got = t1_cff_points(t, g)
+        assert got.len() >= want.len() && got[0..want.len()] == want
+    }
+    let .Some(cff) = t.as_cff([2u32]) else { assert false; return }
+    let .Some(face) = ot.Face.from_bytes(cff_as_otf(cff, 4), 0) else { assert false; return }
+    let o = ot.Outline.new()
+    assert !face.outline(face.default_instance(), 1, mut o) || o.points.is_empty()
+}
+
 test "seac places the accent" {
     let .Some(v) = t1_one([144, 239, 13, 142, 159, 179, 204, 247, 86, 12, 6]) else { assert false; return }
     assert v[0..3] == [0.0, 5.0, 0.0] && v.len() == 26 && v[13..16] == [0.0, 25.0, 40.0]

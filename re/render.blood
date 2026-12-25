@@ -33,6 +33,16 @@ pub struct Stats {
     errors: u64 = 0
 }
 
+/// A picture kept to be drawn again.
+@derive(Copy)
+struct Kept {
+    img: gfx.Image
+    /// How far it was shrunk.
+    shrink: u64
+    /// For a stencil, the colour it is painted in, with every alpha bit set; else 0.
+    fill: u32
+}
+
 /// What drawing one page of a document leaves behind that the next page can use.
 pub struct Cache {
     store: ras.Store
@@ -40,30 +50,60 @@ pub struct Cache {
     font_ids: Map<u32, u64>
     glyph_ids: Map<u64, u64>
     glyph_paths: Vec<gfx.Path>
-    image_ids: Map<u32, gfx.Image>
-    /// How far each kept picture was shrunk.
-    image_shrink: Map<u32, u64>
+    /// By object number.
+    images: Map<u32, Kept>
+    /// Keys of `images`, oldest first; one that was decoded again is in here twice.
+    image_order: std.VecDeque<u32>
     image_px: u64
+    /// Images the store has numbered since it last forgot them all.
+    image_slots: u64
     glyphs: ras.Cache
 }
 
 pub fn Cache.new() -> Cache {
-    Cache { store: ras.Store.new(), fonts: [], font_ids: Map.new(), glyph_ids: Map.new(), glyph_paths: [], image_ids: Map.new(), image_shrink: Map.new(), image_px: 0, glyphs: ras.Cache.new() }
+    Cache { store: ras.Store.new(), fonts: [], font_ids: Map.new(), glyph_ids: Map.new(), glyph_paths: [], images: Map.new(), image_order: std.VecDeque.new(), image_px: 0, image_slots: 0, glyphs: ras.Cache.new() }
 }
 
-/// Lets go of decoded pictures once they add up to more than about a hundred megabytes.
+/// Pixels of decoded pictures a document keeps: a quarter of a gigabyte, what mupdf's store holds by default.
+const KEPT_PIXELS: u64 = 64_000_000
+
+/// Lets go of the oldest decoded pictures once they add up to more than `KEPT_PIXELS`.
 fn Cache.trim(mut c: Cache) {
     // A book that embeds its fonts anew on every page would otherwise keep them all.
     if c.fonts.len() > 400 {
         c = Cache.new()
         return
     }
-    if c.image_px > 24_000_000 {
-        c.store.drop_images()
-        c.image_ids = Map.new()
-        c.image_shrink = Map.new()
-        c.image_px = 0
+    while c.image_px > KEPT_PIXELS {
+        let .Some(key) = c.image_order.pop_front() else { break }
+        c.forget(key)
     }
+    // The store never reuses a number, and each one costs a little even when its pixels are gone.
+    if c.image_slots > 20_000 {
+        c.store.drop_images()
+        c.images = Map.new()
+        c.image_order = std.VecDeque.new()
+        c.image_px = 0
+        c.image_slots = 0
+    }
+}
+
+fn Cache.forget(mut c: Cache, key: u32) {
+    let .Some(k) = c.images.remove(key) else { return }
+    c.store.free_image(k.img)
+    c.image_px -= std.num.min(c.image_px, k.img.w.to_u64() * k.img.h.to_u64())
+}
+
+/// The whole pixels the unit square lands on, edges moved outwards as mupdf does for images, when `m` only scales and
+/// moves it and keeps it upright.
+fn landing(m: gfx.Matrix) -> Option<gfx.IRect> {
+    if !m.is_scale_translate() || !(m.sx > 0.0) || !(m.sy < 0.0) { return .None }
+    let l = std.f32.floor(m.tx + 0.001)
+    let t = std.f32.floor(m.ty + m.sy + 0.001)
+    let w = std.num.max(std.f32.ceil(m.tx + m.sx - 0.001) - l, 1.0f32)
+    let h = std.num.max(std.f32.ceil(m.ty - 0.001) - t, 1.0f32)
+    if !(l > -1.0e6 && l < 1.0e6 && t > -1.0e6 && t < 1.0e6 && w < 1.0e6 && h < 1.0e6) { return .None }
+    .Some(gfx.IRect { l: l.to_i32(), t: t.to_i32(), r: (l + w).to_i32(), b: (t + h).to_i32() })
 }
 
 pub struct Interp {
@@ -92,6 +132,10 @@ pub struct Interp {
     marks: Vec<Mark>
     run_ids: Vec<u16>
     run_xy: Vec<f32>
+    /// The XObject dictionary last listed in `xnames`, and how many were.
+    xdict: Option<pdf.ObjId>
+    xnames: Map<str, pdf.ObjId>
+    xlists: u64
 }
 
 const ID6: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -216,6 +260,9 @@ pub fn Interp.new(w: i32, h: i32) -> Interp {
         marks: [],
         run_ids: [],
         run_xy: [],
+        xdict: .None,
+        xnames: Map.new(),
+        xlists: 0,
     }
 }
 
@@ -245,10 +292,10 @@ fn Interp.clip_box(mut it: Interp, r: gfx.Rect) -> bool {
     let m = it.canvas.matrix()
     if !m.keeps_rects() { return false }
     let d = m.map_rect(r)
-    let l = std.f32.floor(d.l + 0.05)
-    let t = std.f32.floor(d.t + 0.05)
+    let l = std.f32.floor(d.l + 0.001)
+    let t = std.f32.floor(d.t + 0.001)
     it.canvas.set_matrix(gfx.IDENTITY)
-    it.canvas.clip_rect(gfx.Rect { l, t, r: std.num.max(l, std.f32.ceil(d.r - 0.05)), b: std.num.max(t, std.f32.ceil(d.b - 0.05)) }, false, false)
+    it.canvas.clip_rect(gfx.Rect { l, t, r: std.num.max(l, std.f32.ceil(d.r - 0.001)), b: std.num.max(t, std.f32.ceil(d.b - 0.001)) }, false, false)
     it.canvas.set_matrix(m)
     true
 }
@@ -309,6 +356,17 @@ fn Interp.set_font(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str
             let file = it.cache.store.add_font(l.face.clone())
             it.cache.store.give_face(gfx.Face { id }, file, [])
             font.gface = id
+        }
+    }
+    if font.t1 is .Some(t) {
+        if t.as_cff(font.gids) is .Some(cff) {
+            let glyphs = (t.names.len() + 1).to_u32()
+            if ot.Face.from_bytes(cff_as_otf(cff, glyphs), 0) is .Some(face) {
+                let id = (it.cache.fonts.len() + 1).to_u32()
+                let file = it.cache.store.add_font(move face)
+                it.cache.store.give_face(gfx.Face { id }, file, [])
+                font.gface = id
+            }
         }
     }
     it.cache.fonts.push(move font)
@@ -445,7 +503,7 @@ fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails {
         it.tm = mul6([1.0, 0.0, 0.0, 1.0, step, 0.0], it.tm)
     }
     if it.run_ids.len() > 0 {
-        let font = gfx.Font { face: gfx.Face { id: gface }, size: fs.to_f32(), scale_x: it.gs.th.to_f32(), no_curve: 1 }
+        let font = gfx.Font { face: gfx.Face { id: gface }, size: fs.to_f32(), scale_x: it.gs.th.to_f32(), baseline_snap: 1, no_curve: 1 }
         it.canvas.save()
         it.canvas.concat(css6(start))
         it.canvas.concat(css6([1.0, 0.0, 0.0, -1.0, 0.0, it.gs.rise]))
@@ -459,45 +517,73 @@ fn Interp.next_line(mut it: Interp, tx: f64, ty: f64) {
     it.tm = it.tlm
 }
 
+/// `xs[name]`, not resolved. A long dictionary is listed once and then asked by name: a page of thousands of pictures
+/// would otherwise search all of it for each.
+fn Interp.named(mut it: Interp, p: Pdf, xs: pdf.ObjId, name: str) -> Option<pdf.ObjId> {
+    if p.entries(xs) < 64 || it.xlists > 16 { return p.raw(xs, name) }
+    let listed = match it.xdict {
+        .Some(d) => d == xs,
+        .None => false,
+    }
+    if !listed {
+        it.xnames = p.names(xs)
+        it.xdict = .Some(xs)
+        it.xlists += 1
+    }
+    if it.xnames.lookup(name) is .Some(v) { return .Some(v) }
+    p.raw(xs, name)
+}
+
 fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) needs { std.sys.Fs } fails { pdf.Error } {
     let .Some(r) = res else { return }
     let .Some(xs) = p.get(r, "XObject")? else { return }
-    let .Some(x) = p.get(xs, name)? else { return }
+    let .Some(held) = it.named(p, xs, name) else { return }
+    let .Some(x) = p.resolve(held)? else { return }
     if !p.name_of(x, "Subtype")?.contains("Form") {
         if it.capture { it.note(gfx.Rect.xywh(0.0, 0.0, 1.0, 1.0)) }
         if !it.draw { return }
-        let num = p.ref_num(xs, name)
+        let num = match p.kind(held) {
+            .Ref { num, .. } => num,
+            _ => 0,
+        }
         let m = it.canvas.matrix()
-        let across = m.map_vector(gfx.Point { x: 1.0, y: 0.0 })
-        let down = m.map_vector(gfx.Point { x: 0.0, y: 1.0 })
-        let dw = std.num.max(1.0f64, std.f32.sqrt(across.x * across.x + across.y * across.y).to_f64())
-        let dh = std.num.max(1.0f64, std.f32.sqrt(down.x * down.x + down.y * down.y).to_f64())
         let sw = p.num_of(x, "Width", 1.0)?
         let sh = p.num_of(x, "Height", 1.0)?
+        let land = landing(m)
+        let (dw, dh) = match land {
+            .Some(r) => (r.width().to_f64(), r.height().to_f64()),
+            .None => {
+                let across = m.map_vector(gfx.Point { x: 1.0, y: 0.0 })
+                let down = m.map_vector(gfx.Point { x: 0.0, y: 1.0 })
+                (std.num.max(1.0f64, std.f32.sqrt(across.x * across.x + across.y * across.y).to_f64()), std.num.max(1.0f64, std.f32.sqrt(down.x * down.x + down.y * down.y).to_f64()))
+            },
+        }
         let shrink = std.num.clamp(std.num.min(sw / dw, sh / dh).to_u64(), 1u64, 64u64)
+        let fill = fill_word(it.gs.fill) | 0xff00_0000
         if num != 0 {
-            if it.cache.image_ids.lookup(num) is .Some(img) {
-                if (it.cache.image_shrink.lookup(num) ?? 1) <= shrink {
-                    it.blit(img)
+            if it.cache.images.lookup(num) is .Some(k) {
+                if (k.fill == 0 || k.fill == fill) && k.shrink <= shrink {
+                    it.place(k.img, land)
                     return
                 }
             }
         }
         match load_image(mut p, res, x, it.gs.fill, 0, shrink)? {
             .Some(pix) => {
-                let img = it.cache.store.image(pix.w, pix.h, false, pix.px)
                 let stencil = match p.get(x, "ImageMask")? {
                     .Some(v) => p.kind(v) is .Bool(true),
                     .None => false,
                 }
-                let keep = num != 0 && !stencil
-                if keep {
-                    it.cache.image_ids.insert(num, img)
-                    it.cache.image_shrink.insert(num, shrink)
+                it.cache.image_slots += 1
+                let img = it.cache.store.image_of(pix.w, pix.h, if pix.opaque { ras.OPAQUE } else { ras.PREMULTIPLIED }, move pix.px)
+                if num != 0 {
+                    it.cache.forget(num)
+                    it.cache.images.insert(num, Kept { img, shrink, fill: if stencil { fill } else { 0 } })
+                    it.cache.image_order.push_back(num)
                     it.cache.image_px += img.w.to_u64() * img.h.to_u64()
                 }
-                it.blit(img)
-                if !keep { it.cache.store.free_image(img) }
+                it.place(img, land)
+                if num == 0 { it.cache.store.free_image(img) }
             },
             .None => { it.stats.images += 1 },
         }
@@ -564,6 +650,18 @@ fn Interp.pattern(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
     }
     it.shades.push(move s)
     (it.shades.len() - 1).to_i64()
+}
+
+/// Draws an image over the pixels of `land`, or over the unit square when there are none: copied when it has their size.
+fn Interp.place(mut it: Interp, img: gfx.Image, land: Option<gfx.IRect>) {
+    let .Some(at) = land else { return it.blit(img) }
+    if img.is_none() || !it.draw { return }
+    it.stats.drawn += 1
+    let same = img.w == at.width() && img.h == at.height()
+    let m = it.canvas.matrix()
+    it.canvas.set_matrix(gfx.IDENTITY)
+    it.canvas.draw_image(img, gfx.Rect.xywh(0.0, 0.0, img.w.to_f32(), img.h.to_f32()), at.to_rect(), if same { gfx.NEAREST } else { gfx.LINEAR }, false, gfx.Paint { blend: it.gs.blend, ..gfx.Paint.fill(gfx.Color { r: 1.0, g: 1.0, b: 1.0, a: it.gs.fill.a }) }, it.cache.store)
+    it.canvas.set_matrix(m)
 }
 
 fn Interp.blit(mut it: Interp, img: gfx.Image) {
@@ -645,11 +743,11 @@ fn Interp.inline_image(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, args:
         return
     }
     let raw = d[from..end]
-    let px: Vec<u8> = []
     if filter == "DCT" || filter == "DCTDecode" {
         match decode_picture(raw) {
             .Some(pix) => {
-                let img = it.cache.store.image(pix.w, pix.h, false, pix.px)
+                it.cache.image_slots += 1
+                let img = it.cache.store.image_of(pix.w, pix.h, ras.OPAQUE, move pix.px)
                 it.blit(img)
                 it.cache.store.free_image(img)
             },
@@ -664,8 +762,9 @@ fn Interp.inline_image(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, args:
         it.stats.images += 1
         return
     }
-    px = if mask { mask_rgba(w, h, inv, data, it.gs.fill) } else { samples_rgba(cs, w, h, bpc, inv, data, 1).px }
-    let img = it.cache.store.image(w.to_i32(), h.to_i32(), false, px)
+    let pix = if mask { mask_rgba(w, h, inv, data, it.gs.fill) } else { samples_rgba(cs, w, h, bpc, inv, data, 1) }
+    it.cache.image_slots += 1
+    let img = it.cache.store.image_of(pix.w, pix.h, if pix.opaque { ras.OPAQUE } else { ras.PREMULTIPLIED }, move pix.px)
     it.blit(img)
     it.cache.store.free_image(img)
 }

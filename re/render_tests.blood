@@ -1,13 +1,17 @@
 namespace re
 
 /// A PDF of one page, `w` by `h` points, that draws `content`.
-priv fn page_pdf(w: str, h: str, content: str) -> Vec<u8> {
-    let objs = [
+priv fn page_pdf(w: str, h: str, content: str) -> Vec<u8> { page_pdf_with(w, h, content, "", []) }
+
+/// The same with the page's `resources`; `more` are objects 5 and up.
+priv fn page_pdf_with(w: str, h: str, content: str, resources: str, more: [str]) -> Vec<u8> {
+    let objs: Vec<str> = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Contents 4 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Contents 4 0 R /Resources << $resources >> >>",
         "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
     ]
+    for m in more { objs.push(m.clone()) }
     let out = std.bytes.Bytes.new()
     out.push_str("%PDF-1.4\n")
     let at: Vec<u64> = []
@@ -24,6 +28,11 @@ priv fn page_pdf(w: str, h: str, content: str) -> Vec<u8> {
     }
     out.push_str("trailer\n<< /Size ${objs.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// An image object of `w` by `h` samples given as hex digits; `kind` is the rest of its dictionary.
+priv fn hex_image(w: u64, h: u64, kind: str, hex: str) -> str {
+    "<< /Type /XObject /Subtype /Image /Width $w /Height $h $kind /Filter /ASCIIHexDecode /Length ${hex.len() + 1} >>\nstream\n$hex>\nendstream"
 }
 
 /// Small shapes all over a page of 200.25 by 300.25 points, inside a clip the size of the page. Lengths are quarter
@@ -82,6 +91,123 @@ test "a clip that ends inside a pixel keeps the whole pixel" {
                 let inside = i >= 2 && i < 13 && j >= 7 && j < 18
                 assert row[i] == (if inside { 0xFF000000u32 } else { 0xFFFFFFFFu32 })
             }
+        }
+    }
+}
+
+test "a picture covers every pixel it touches, the right way up" {
+    provide { std.sys.Host } {
+        let four = hex_image(2, 2, "/ColorSpace /DeviceRGB /BitsPerComponent 8", "FF0000 00FF00 0000FF 000000")
+        let p = Pdf.open(page_pdf_with("20", "20", "q 10.5 0 0 10.5 2.25 2.25 cm /Im Do Q", "/XObject << /Im 5 0 R >>", [four]))?
+        let cache = Cache.new()
+        for _ in 0..2 {
+            let shot = render_page(mut p, mut cache, 0, 1.0)?
+            for j in 0..20u64 {
+                let row = shot.row(j)
+                for i in 0..20u64 {
+                    let inside = i >= 2 && i < 13 && j >= 7 && j < 18
+                    assert (row[i] != 0xFFFFFFFFu32) == inside
+                    assert row[i] >> 24 == 255
+                }
+            }
+            assert shot.row(7)[2] == 0xFF0000FFu32 && shot.row(7)[12] == 0xFF00FF00u32
+            assert shot.row(17)[2] == 0xFFFF0000u32 && shot.row(17)[12] == 0xFF000000u32
+        }
+    }
+}
+
+test "a stencil kept in one colour is not drawn in another" {
+    provide { std.sys.Host } {
+        let mask = hex_image(8, 8, "/ImageMask true /BitsPerComponent 1", "00 00 00 00 0F 0F 0F 0F")
+        let content = "1 0 0 rg q 8 0 0 8 0 12 cm /M Do Q 0 0 1 rg q 8 0 0 8 10 12 cm /M Do Q 1 0 0 rg q 8 0 0 8 0 2 cm /M Do Q"
+        let p = Pdf.open(page_pdf_with("20", "20", content, "/XObject << /M 5 0 R >>", [mask]))?
+        let cache = Cache.new()
+        for _ in 0..2 {
+            let shot = render_page(mut p, mut cache, 0, 1.0)?
+            assert shot.row(2)[3] == 0xFF0000FFu32 && shot.row(2)[13] == 0xFFFF0000u32 && shot.row(12)[3] == 0xFF0000FFu32
+            // The lower half of the stencil is ink only in its left half.
+            assert shot.row(6)[1] == 0xFF0000FFu32 && shot.row(6)[6] == 0xFFFFFFFFu32 && shot.row(6)[16] == 0xFFFFFFFFu32
+        }
+    }
+}
+
+test "a part of a page with pictures has the pixels of the whole page" {
+    provide { std.sys.Host } {
+        let hex = ""
+        for j in 0..16u64 {
+            for i in 0..16u64 { hex.push(std.text.fmt_hex_u64_upper((i * 16 + j) << 16 | ((i * j * 7) % 256) << 8 | (255 - j * 16), 6)) }
+        }
+        let photo = hex_image(16, 16, "/ColorSpace /DeviceRGB /BitsPerComponent 8", hex)
+        let bits = hex_image(16, 4, "/ImageMask true /BitsPerComponent 1", "A5A5 0FF0 3C3C 81BD")
+        let content = "q 37.3 0 0 21.7 10.2 60.4 cm /P Do Q q 9 0 0 9 60.5 20.25 cm /P Do Q 0.2 0.5 0.3 rg q 50 0 0 12.5 20 100 cm /B Do Q q 40 30 -30 40 110 30 cm /P Do Q q 120 0 0 90 3.1 2.9 cm /P Do Q"
+        let p = Pdf.open(page_pdf_with("140.5", "130.25", content, "/XObject << /P 5 0 R /B 6 0 R >>", [photo, bits]))?
+        let cache = Cache.new()
+        let whole = render_page(mut p, mut cache, 0, 1.5)?
+        assert whole.w == 211 && whole.h == 196
+        let inked: u64 = 0
+        for j in 0..196u64 {
+            for v in whole.row(j) { if v != 0xFFFFFFFF { inked += 1 } }
+        }
+        assert inked > 10_000
+        for (x, y, w, h) in [(11u64, 13u64, 90u64, 70u64), (0, 0, 64, 64), (100, 90, 111, 106), (58, 3, 9, 190)] {
+            let part = render_region(mut p, mut cache, 0, 1.5, x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32())?
+            // A stretched picture is sampled in floats from where the canvas starts: a level may round the other way.
+            let near: u64 = 0
+            let far: u64 = 0
+            for j in 0..h {
+                let got = part.row(j)
+                let want = whole.row(j + y)
+                for i in 0..w {
+                    if got[i] == want[i + x] { continue }
+                    near += 1
+                    for c in [0u32, 8, 16] {
+                        let a = got[i] >> c & 255
+                        let b = want[i + x] >> c & 255
+                        if a > b + 1 || b > a + 1 { far += 1 }
+                    }
+                }
+            }
+            assert far == 0 && near * 200 < w * h
+        }
+    }
+}
+
+test "pictures are let go oldest first, and all of them once the store is full of numbers" {
+    let c = Cache.new()
+    for num in 1..4u32 {
+        let img = c.store.image_of(2, 2, ras.OPAQUE, Vec.filled(4, 0xFF00_0000u32))
+        c.images.insert(num, Kept { img, shrink: 1, fill: 0 })
+        c.image_order.push_back(num)
+        c.image_px += 4
+        c.image_slots += 1
+    }
+    c.trim()
+    assert c.images.len() == 3 && c.image_px == 12
+    c.image_px = KEPT_PIXELS + 3
+    c.trim()
+    assert c.images.len() == 2 && c.images.lookup(1u32).is_none() && c.image_px == KEPT_PIXELS - 1
+    c.image_slots = 20_001
+    c.trim()
+    assert c.images.len() == 0 && c.image_px == 0 && c.image_slots == 0
+}
+
+test "a picture is found by name among many, the first of a name twice" {
+    provide { std.sys.Host } {
+        let names = ""
+        let content = ""
+        let pictures: Vec<str> = []
+        for i in 0..70u64 {
+            names.push("/I$i ${i + 5} 0 R ")
+            content.push("q 2 0 0 2 ${i % 10 * 2} ${i / 10 * 2} cm /I$i Do Q\n")
+            pictures.push(hex_image(1, 1, "/ColorSpace /DeviceRGB /BitsPerComponent 8", std.text.fmt_hex_u64_upper(i * 3 << 16 | (255 - i * 3) << 8 | i, 6)))
+        }
+        names.push("/I3 10 0 R")
+        let p = Pdf.open(page_pdf_with("20", "14", content, "/XObject << $names >>", pictures))?
+        let cache = Cache.new()
+        let shot = render_page(mut p, mut cache, 0, 1.0)?
+        for i in 0..70u64 {
+            let want = (i * 3).to_u32() | (255 - i * 3).to_u32() << 8 | i.to_u32() << 16 | 0xFF00_0000
+            for (dx, dy) in [(0u64, 0u64), (1, 1)] { assert shot.row(13 - i / 10 * 2 - dy)[i % 10 * 2 + dx] == want }
         }
     }
 }

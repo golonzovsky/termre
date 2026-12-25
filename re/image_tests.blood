@@ -1,0 +1,108 @@
+namespace re
+
+/// Numbers that look random and are the same every time.
+priv fn noise(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x: u64 = 12345
+    for _ in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push((x >> 16 & 255).to_u8())
+    }
+    out
+}
+
+priv fn bit_at(d: [u8], row: u64, x: u64, y: u64) -> u32 { (d[y * row + x / 8].to_u32() >> (7 - x % 8).to_u32()) & 1 }
+
+test "one-bit samples are averaged the same in every block size" {
+    let w: u64 = 37
+    let h: u64 = 19
+    let row = (w + 7) / 8
+    let d = noise(row * h)
+    for i in 0..d.len() { if i % 5 == 0 { d[i] = 255 } else if i % 7 == 0 { d[i] = 0 } }
+    for f in [2u64, 3, 4, 5, 8, 16] {
+        for invert in [false, true] {
+            let grey = bits_rgba(w, h, f, false, invert, d, gfx.BLACK)
+            let ink = bits_rgba(w, h, f, true, invert, d, gfx.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+            let ow = (w + f - 1) / f
+            assert grey.w.to_u64() == ow && grey.h.to_u64() == (h + f - 1) / f && grey.opaque && !ink.opaque
+            for oy in 0..grey.h.to_u64() {
+                for ox in 0..ow {
+                    let n: u32 = 0
+                    for y in (oy * f)..std.num.min(h, (oy + 1) * f) {
+                        for x in (ox * f)..std.num.min(w, (ox + 1) * f) { if (bit_at(d, row, x, y) == 1) == invert { n += 1 } }
+                    }
+                    let a = n * 255 / (f * f).to_u32()
+                    assert grey.px[oy * ow + ox] == (255 - a) * 0x01_0101 | 0xFF00_0000
+                    let got = ink.px[oy * ow + ox]
+                    assert got >> 24 == a && got >> 8 & 0xFFFF == 0 && (got & 255) + 1 >= a && got & 255 <= a
+                }
+            }
+        }
+    }
+}
+
+test "a stencil at full size has ink where the bits say" {
+    let w: u64 = 13
+    let h: u64 = 5
+    let row = (w + 7) / 8
+    let d = noise(row * h)
+    for invert in [false, true] {
+        let m = mask_rgba(w, h, invert, d, gfx.Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 })
+        assert !m.opaque && m.px.len() == w * h
+        for y in 0..h {
+            for x in 0..w { assert m.px[y * w + x] == (if (bit_at(d, row, x, y) == 0) != invert { 0xFF00_FF00u32 } else { 0u32 }) }
+        }
+    }
+    // A short stream reads as clear bits.
+    let short = mask_rgba(8, 2, false, [0xF0u8], gfx.BLACK)
+    assert short.px[0] == 0 && short.px[4] == 0xFF00_0000u32 && short.px[8] == 0xFF00_0000u32 && short.px[15] == 0xFF00_0000u32
+}
+
+test "samples of every kind become the same pixels as one at a time" {
+    let d = noise(4 * 9 * 6)
+    let grey = samples_rgba(cs_simple(0), 9, 6, 8, false, d, 1)
+    let rgb = samples_rgba(cs_simple(1), 9, 6, 8, false, d, 1)
+    let cmyk = samples_rgba(cs_simple(2), 9, 6, 8, false, d, 1)
+    let table = noise(3 * 256)
+    let pal = samples_rgba(Cs { kind: 3, n: 1, base: 1, lookup: table.clone() }, 9, 6, 8, false, d, 1)
+    for i in 0..54u64 {
+        let g = d[i].to_u32()
+        assert grey.px[i] == g * 0x01_0101 | 0xFF00_0000
+        assert rgb.px[i] == d[i * 3].to_u32() | d[i * 3 + 1].to_u32() << 8 | d[i * 3 + 2].to_u32() << 16 | 0xFF00_0000
+        let k = d[i * 4 + 3].to_u32()
+        assert cmyk.px[i] == (255 - std.num.min(255u32, d[i * 4].to_u32() + k)) | (255 - std.num.min(255u32, d[i * 4 + 1].to_u32() + k)) << 8 | (255 - std.num.min(255u32, d[i * 4 + 2].to_u32() + k)) << 16 | 0xFF00_0000
+        let t = d[i].to_u64() * 3
+        assert pal.px[i] == table[t].to_u32() | table[t + 1].to_u32() << 8 | table[t + 2].to_u32() << 16 | 0xFF00_0000
+    }
+    let inv = samples_rgba(cs_simple(0), 9, 6, 8, true, d, 1)
+    assert inv.px[7] == (255 - d[7].to_u32()) * 0x01_0101 | 0xFF00_0000
+    // One bit a pixel, rows padded to whole bytes; then four bits.
+    let two = samples_rgba(cs_simple(0), 11, 3, 1, false, d, 1)
+    for y in 0..3u64 {
+        for x in 0..11u64 { assert two.px[y * 11 + x] == (if bit_at(d, 2, x, y) == 1 { 0xFFFF_FFFFu32 } else { 0xFF00_0000u32 }) }
+    }
+    let four = samples_rgba(cs_simple(0), 3, 2, 4, false, [0x0Fu8, 0x80, 0x37, 0xC0], 1)
+    assert four.px == [0xFF00_0000u32, 0xFFFF_FFFF, 0xFF88_8888, 0xFF33_3333, 0xFF77_7777, 0xFFCC_CCCC]
+    // A stream that ends early reads as zeros.
+    let cut = samples_rgba(cs_simple(1), 2, 2, 8, false, [1u8, 2, 3, 4, 5, 6, 7], 1)
+    assert cut.px == [0xFF03_0201u32, 0xFF06_0504, 0xFF00_0007, 0xFF00_0000]
+}
+
+test "samples averaged in blocks leave out what does not fill a block" {
+    let d = noise(3 * 7 * 5)
+    let half = samples_rgba(cs_simple(1), 7, 5, 8, false, d, 2)
+    assert half.w == 3 && half.h == 2
+    for oy in 0..2u64 {
+        for ox in 0..3u64 {
+            let want: u32 = 0xFF00_0000
+            for c in 0..3u64 {
+                let sum: u32 = 0
+                for y in (oy * 2)..(oy * 2 + 2) { for x in (ox * 2)..(ox * 2 + 2) { sum += d[(y * 7 + x) * 3 + c].to_u32() } }
+                want |= (sum / 4) << (c * 8).to_u32()
+            }
+            assert half.px[oy * 3 + ox] == want
+        }
+    }
+    let small = shrink_pix(samples_rgba(cs_simple(1), 7, 5, 8, false, d, 1), 2)
+    assert small.w == 3 && small.h == 2 && small.px == half.px
+}

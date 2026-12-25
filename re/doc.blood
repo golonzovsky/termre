@@ -52,6 +52,33 @@ pub fn Pdf.raw(p: Pdf, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
     pdf.dict_get(p.data, p.doc.arena, p.doc.objstm_pool.view_of(), d, key)
 }
 
+/// How many entries `dict` has.
+pub fn Pdf.entries(p: Pdf, dict: pdf.ObjId) -> u64 {
+    match pdf.arena_get(p.doc.arena, dict) {
+        .Dict { len, .. } => len.to_u64(),
+        _ => 0,
+    }
+}
+
+/// What `Pdf.raw` finds in `dict`, by name. A name that is not plain ASCII is left out: `Pdf.raw` still finds it.
+pub fn Pdf.names(p: Pdf, dict: pdf.ObjId) -> Map<str, pdf.ObjId> {
+    let out: Map<str, pdf.ObjId> = Map.new()
+    let .Dict { start, len } = pdf.arena_get(p.doc.arena, dict) else { return out }
+    let all = p.doc.arena.entries()
+    if start.to_u64() + len.to_u64() > all.len() { return out }
+    let key = std.bytes.Bytes.new()
+    for i in start.to_u64()..(start.to_u64() + len.to_u64()) {
+        key.clear()
+        pdf.push_span(mut key, p.data, p.doc.arena.pool(), p.doc.objstm_pool.view_of(), all[i].key)
+        let plain = key.len() == all[i].key.len
+        for b in key.view_of() { if b >= 128 { plain = false } }
+        if !plain { continue }
+        let name = std.text.from_utf8_lossy(key.view_of())
+        if out.lookup(name) is .None { out.insert(name, all[i].val) }
+    }
+    out
+}
+
 pub fn Pdf.get(mut p: Pdf, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
     let .Some(v) = p.raw(dict, key) else { return .None }
     p.resolve(v)?

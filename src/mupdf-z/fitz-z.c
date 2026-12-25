@@ -77,13 +77,16 @@ static int re_draw(fz_page *page, fz_matrix ctm, fz_pixmap *pix) {
     if (re_docs[i].doc == page->doc) handle = re_docs[i].handle;
   if (handle) {
     size_t need = (size_t)pix->w * (size_t)pix->h * 3;
-    unsigned char *buf = malloc(need);
+    // Blood writes its rows only once the page has been drawn, so a pixmap without padding can take them directly.
+    int packed = pix->stride == (ptrdiff_t)pix->w * 3;
+    unsigned char *buf = packed ? pix->samples : malloc(need);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     if (buf && re_render_region(handle, (uint32_t)page->number, ctm.a, pix->x - (int)lroundf(ctm.e), pix->y - (int)lroundf(ctm.f),
                                 pix->w, pix->h, buf, need) == (int64_t)need) {
-      for (int y = 0; y < pix->h; y++)
-        memcpy(pix->samples + (size_t)y * (size_t)pix->stride, buf + (size_t)y * (size_t)pix->w * 3, (size_t)pix->w * 3);
+      if (!packed)
+        for (int y = 0; y < pix->h; y++)
+          memcpy(pix->samples + (size_t)y * (size_t)pix->stride, buf + (size_t)y * (size_t)pix->w * 3, (size_t)pix->w * 3);
       ok = 1;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -96,7 +99,7 @@ static int re_draw(fz_page *page, fz_matrix ctm, fz_pixmap *pix) {
         fclose(f);
       }
     }
-    free(buf);
+    if (!packed) free(buf);
   }
   pthread_mutex_unlock(&re_mu);
   return ok;
