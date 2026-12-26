@@ -116,6 +116,85 @@ test "a picture covers every pixel it touches, the right way up" {
     }
 }
 
+test "a picture that lands on fewer pixels is kept at that size, and drawn the same again" {
+    provide { std.sys.Host } {
+        let p = Pdf.open(page_pdf_with("20", "20", "q 11 0 0 9 3 4 cm /P Do Q", "/XObject << /P 5 0 R >>", [ramp_image()]))?
+        let cache = Cache.new()
+        let first = render_page(mut p, mut cache, 0, 1.0)?
+        let .Some(kept) = cache.images.lookup(5) else { assert false; return }
+        assert kept.img.w == 11 && kept.img.h == 9 && !kept.full && kept.sized && !kept.turned
+        assert first.row(6)[8] == 0xFFFFFFFFu32 && first.row(7)[3] != 0xFFFFFFFFu32 && first.row(15)[13] != 0xFFFFFFFFu32 && first.row(16)[8] == 0xFFFFFFFFu32
+        // Its corners are near those of the samples: blue falls from the top, red grows to the right.
+        assert first.row(7)[3] >> 16 & 255 > 220 && first.row(15)[3] >> 16 & 255 < 60 && first.row(7)[13] & 255 > 200 && first.row(7)[3] & 255 < 40
+        let again = render_page(mut p, mut cache, 0, 1.0)?
+        for j in 0..20u64 { assert again.row(j) == first.row(j) }
+        // Far larger, it is read again and kept whole, which then serves a smaller size too; a new cache draws the first again.
+        let _ = render_page(mut p, mut cache, 0, 4.0)?
+        let .Some(big) = cache.images.lookup(5) else { assert false; return }
+        assert big.img.w == 16 && big.img.h == 16 && big.full && !big.sized
+        let _ = render_page(mut p, mut cache, 0, 0.5)?
+        let .Some(small) = cache.images.lookup(5) else { assert false; return }
+        assert small.img.w == 16 && !small.sized
+        let cold = Cache.new()
+        let third = render_page(mut p, mut cold, 0, 1.0)?
+        for j in 0..20u64 { assert third.row(j) == first.row(j) }
+    }
+}
+
+/// Sixteen by sixteen samples: red grows to the right, blue falls from the top.
+priv fn ramp_image() -> str {
+    let hex = ""
+    for j in 0..16u64 {
+        for i in 0..16u64 { hex.push(std.text.fmt_hex_u64_upper((i * 16 + j) << 16 | ((i * j * 7) % 256) << 8 | (255 - j * 16), 6)) }
+    }
+    hex_image(16, 16, "/ColorSpace /DeviceRGB /BitsPerComponent 8", hex)
+}
+
+test "a picture that lands upside down is kept turned over, and one drawn larger at its landing size" {
+    provide { std.sys.Host } {
+        let up = Pdf.open(page_pdf_with("20", "20", "q 11 0 0 9 3 4 cm /P Do Q", "/XObject << /P 5 0 R >>", [ramp_image()]))?
+        let down = Pdf.open(page_pdf_with("20", "20", "q 11 0 0 -9 3 13 cm /P Do Q", "/XObject << /P 5 0 R >>", [ramp_image()]))?
+        let c0 = Cache.new()
+        let c1 = Cache.new()
+        let a = render_page(mut up, mut c0, 0, 1.0)?
+        for _ in 0..2 {
+            let b = render_page(mut down, mut c1, 0, 1.0)?
+            let .Some(kept) = c1.images.lookup(5) else { assert false; return }
+            assert kept.sized && kept.turned && !kept.full && kept.img.w == 11 && kept.img.h == 9
+            for j in 0..20u64 { assert b.row(j) == a.row(if j >= 7 && j < 16 { 22 - j } else { j }) }
+        }
+        // Twice the zoom: 22 by 18 pixels from 16 by 16 samples.
+        let big = render_page(mut up, mut c0, 0, 2.0)?
+        let .Some(kept) = c0.images.lookup(5) else { assert false; return }
+        assert kept.sized && !kept.turned && !kept.full && kept.img.w == 22 && kept.img.h == 18
+        assert big.row(14)[6] >> 16 & 255 > 220 && big.row(31)[6] >> 16 & 255 < 60 && big.row(14)[27] & 255 > 200 && big.row(13)[6] == 0xFFFFFFFFu32
+        let again = render_page(mut up, mut c0, 0, 2.0)?
+        for j in 0..40u64 { assert again.row(j) == big.row(j) }
+    }
+}
+
+test "a picture that lands at two sizes in one draw is kept as it is" {
+    provide { std.sys.Host } {
+        let content = "q 11 0 0 9 3 4 cm /P Do Q q 13 0 0 12 20 20 cm /P Do Q q 11 0 0 9 23 4 cm /P Do Q"
+        let p = Pdf.open(page_pdf_with("40", "40", content, "/XObject << /P 5 0 R >>", [ramp_image()]))?
+        let cache = Cache.new()
+        let first = render_page(mut p, mut cache, 0, 1.0)?
+        let .Some(kept) = cache.images.lookup(5) else { assert false; return }
+        assert !kept.sized && kept.full && kept.img.w == 16 && kept.img.h == 16
+        assert first.row(30)[5] != 0xFFFFFFFFu32 && first.row(12)[25] != 0xFFFFFFFFu32 && first.row(30)[28] != 0xFFFFFFFFu32
+        let again = render_page(mut p, mut cache, 0, 1.0)?
+        for j in 0..40u64 {
+            for i in 0..40u64 {
+                for c in [0u32, 8, 16] {
+                    let x = again.row(j)[i] >> c & 255
+                    let y = first.row(j)[i] >> c & 255
+                    assert x <= y + 3 && y <= x + 3
+                }
+            }
+        }
+    }
+}
+
 test "a stencil kept in one colour is not drawn in another" {
     provide { std.sys.Host } {
         let mask = hex_image(8, 8, "/ImageMask true /BitsPerComponent 1", "00 00 00 00 0F 0F 0F 0F")
@@ -176,16 +255,17 @@ test "pictures are let go oldest first, and all of them once the store is full o
     let c = Cache.new()
     for num in 1..4u32 {
         let img = c.store.image_of(2, 2, ras.OPAQUE, Vec.filled(4, 0xFF00_0000u32))
-        c.images.insert(num, Kept { img, shrink: 1, fill: 0 })
-        c.image_order.push_back(num)
-        c.image_px += 4
+        c.keep(num, Kept { img, full: true, fill: 0 })
         c.image_slots += 1
     }
     c.trim()
     assert c.images.len() == 3 && c.image_px == 12
+    // One kept again is as new as that: the second is now the oldest.
+    c.keep(1, Kept { img: c.store.image_of(2, 2, ras.OPAQUE, Vec.filled(4, 0xFF00_0000u32)), full: true, fill: 0 })
+    assert c.images.len() == 3 && c.image_px == 12
     c.image_px = KEPT_PIXELS + 3
     c.trim()
-    assert c.images.len() == 2 && c.images.lookup(1u32).is_none() && c.image_px == KEPT_PIXELS - 1
+    assert c.images.len() == 2 && c.images.lookup(2u32).is_none() && c.image_px == KEPT_PIXELS - 1
     c.image_slots = 20_001
     c.trim()
     assert c.images.len() == 0 && c.image_px == 0 && c.image_slots == 0

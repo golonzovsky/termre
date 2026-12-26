@@ -106,3 +106,71 @@ test "samples averaged in blocks leave out what does not fill a block" {
     let small = shrink_pix(samples_rgba(cs_simple(1), 7, 5, 8, false, d, 1), 2)
     assert small.w == 3 && small.h == 2 && small.px == half.px
 }
+
+test "samples of one, two and four bits in blocks are the full-size pixels averaged" {
+    let d = noise(600)
+    let table = noise(3 * 4)
+    let spaces = [(cs_simple(0), 1u64), (Cs { kind: 3, n: 1, base: 1, lookup: table.clone() }, 1), (cs_simple(0), 2), (Cs { kind: 3, n: 1, base: 1, lookup: table.clone() }, 2), (cs_simple(0), 4)]
+    let w: u64 = 37
+    let h: u64 = 13
+    for sp in spaces {
+        let (cs, bpc) = sp
+        let row = (w * bpc + 7) / 8
+        for invert in [false, true] {
+            // Mostly set bits, mostly clear ones, and a stream that ends in the middle of a row.
+            for kind in 0..3u64 {
+                let data = d[..(if kind == 2 { row * 7 + 2 } else { row * h })].to_vec()
+                if kind < 2 { for i in 0..data.len() { if i % 3 != 0 { data[i] = if kind == 0 { 255 } else { 0 } } } }
+                let full = samples_rgba(cs, w, h, bpc, invert, data, 1)
+                for f in [2u64, 3, 4, 5, 8] {
+                    let got = samples_rgba(cs, w, h, bpc, invert, data, f)
+                    let want = shrink_pix(full, f)
+                    assert got.w == want.w && got.h == want.h && got.opaque && got.px == want.px
+                }
+            }
+        }
+    }
+    let four = samples_rgba(Cs { kind: 3, n: 1, base: 1, lookup: table.clone() }, 4, 1, 2, false, [0x1Bu8], 1)
+    for i in 0..4u64 { assert four.px[i] == table[i * 3].to_u32() | table[i * 3 + 1].to_u32() << 8 | table[i * 3 + 2].to_u32() << 16 | 0xFF00_0000 }
+}
+
+test "a picture brought to a size is weighed from the four pixels around each centre" {
+    let d = noise(9 * 7 * 4)
+    let px: Vec<u32> = []
+    for i in 0..63u64 {
+        let a = d[i * 4 + 3].to_u32()
+        px.push(a << 24 | d[i * 4].to_u32() * a / 255 | (d[i * 4 + 1].to_u32() * a / 255) << 8 | (d[i * 4 + 2].to_u32() * a / 255) << 16)
+    }
+    let p = Pix { w: 9, h: 7, px: px.clone(), opaque: false }
+    for size in [(6u64, 5u64), (9, 7), (5, 4), (8, 7), (9, 4)] {
+        let (ow, oh) = size
+        let got = fit_pix(p, ow, oh, false)
+        assert got.w.to_u64() == ow && got.h.to_u64() == oh && !got.opaque && got.px.len() == ow * oh
+        for y in 0..oh {
+            let fy = std.num.clamp((y.to_f64() + 0.5) * 7.0 / oh.to_f64() - 0.5, 0.0f64, 6.0f64)
+            let y0 = std.num.min(fy.to_u64(), 5u64)
+            let ty = fy - y0.to_f64()
+            for x in 0..ow {
+                let fx = std.num.clamp((x.to_f64() + 0.5) * 9.0 / ow.to_f64() - 0.5, 0.0f64, 8.0f64)
+                let x0 = std.num.min(fx.to_u64(), 7u64)
+                let tx = fx - x0.to_f64()
+                for c in [0u32, 8, 16, 24] {
+                    let v00 = ((px[y0 * 9 + x0] >> c) & 255).to_f64()
+                    let v01 = ((px[y0 * 9 + x0 + 1] >> c) & 255).to_f64()
+                    let v10 = ((px[y0 * 9 + 9 + x0] >> c) & 255).to_f64()
+                    let v11 = ((px[y0 * 9 + 9 + x0 + 1] >> c) & 255).to_f64()
+                    let want = (v00 * (1.0 - tx) + v01 * tx) * (1.0 - ty) + (v10 * (1.0 - tx) + v11 * tx) * ty
+                    assert std.f64.abs(((got.px[y * ow + x] >> c) & 255).to_f64() - want) <= 3.0
+                }
+            }
+        }
+    }
+    assert fit_pix(p, 9, 7, false).px == px
+    // Turned over, it has the same rows, the last one first.
+    let up = fit_pix(p, 6, 5, false)
+    let down = fit_pix(p, 6, 5, true)
+    for y in 0..5u64 { assert down.px[(y * 6)..(y * 6 + 6)] == up.px[((4 - y) * 6)..((4 - y) * 6 + 6)] }
+    let flat = fit_pix(Pix { w: 4, h: 4, px: Vec.filled(16, 0xFF12_3456u32), opaque: true }, 3, 2, false)
+    assert flat.opaque && flat.px.len() == 6
+    for v in flat.px { assert v == 0xFF12_3456u32 }
+}

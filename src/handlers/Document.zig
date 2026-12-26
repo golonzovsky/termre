@@ -109,7 +109,7 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, path: [:0]const u8, config
         std.debug.print("Failed to open document: {s}\n", .{err_msg});
         return types.DocumentError.FailedToOpenDocument;
     };
-    errdefer c.fz_drop_document(ctx, doc);
+    errdefer c.fz_drop_document_z(ctx, doc);
 
     const page_count = c.fz_count_pages_z(ctx, doc);
     if (page_count <= 0) return types.DocumentError.FailedToOpenDocument;
@@ -133,7 +133,7 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, path: [:0]const u8, config
 
 pub fn deinit(self: *Self) void {
     self.exporter.deinit();
-    c.fz_drop_document(self.ctx, self.doc);
+    c.fz_drop_document_z(self.ctx, self.doc);
     c.fz_drop_context(self.ctx);
 }
 
@@ -153,10 +153,10 @@ fn reloadAttempt(self: *Self) !void {
     const doc = c.fz_open_document_z(self.ctx, self.path.ptr) orelse return types.DocumentError.PageLoadFailed;
     const page_count = c.fz_count_pages_z(self.ctx, doc);
     if (page_count <= 0) {
-        c.fz_drop_document(self.ctx, doc);
+        c.fz_drop_document_z(self.ctx, doc);
         return types.DocumentError.PageLoadFailed;
     }
-    if (self.doc) |old| c.fz_drop_document(self.ctx, old);
+    if (self.doc) |old| c.fz_drop_document_z(self.ctx, old);
     self.doc = doc;
 
     self.total_pages = @intCast(@min(page_count, std.math.maxInt(u16)));
@@ -570,7 +570,7 @@ pub fn keyOfFile(allocator: std.mem.Allocator, io: std.Io, path: [:0]const u8) !
     c.fz_set_error_callback(ctx, null, null);
     c.fz_set_warning_callback(ctx, null, null);
     const doc = c.fz_open_document_z(ctx, path.ptr) orelse return types.DocumentError.FailedToOpenDocument;
-    defer c.fz_drop_document(ctx, doc);
+    defer c.fz_drop_document_z(ctx, doc);
     return documentKey(allocator, io, ctx, doc, path);
 }
 

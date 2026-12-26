@@ -37,10 +37,14 @@ pub struct Stats {
 @derive(Copy)
 struct Kept {
     img: gfx.Image
-    /// How far it was shrunk.
-    shrink: u64
+    /// Whether it has every sample of the picture.
+    full: bool
     /// For a stencil, the colour it is painted in, with every alpha bit set; else 0.
     fill: u32
+    /// Whether it was brought to the size it landed on, and then whether its rows were turned over for a landing
+    /// upside down. Such a picture serves that landing only.
+    sized: bool = false
+    turned: bool = false
 }
 
 /// What drawing one page of a document leaves behind that the next page can use.
@@ -53,7 +57,8 @@ pub struct Cache {
     /// By object number.
     images: Map<u32, Kept>
     /// Keys of `images`, oldest first; one that was decoded again is in here twice.
-    image_order: std.VecDeque<u32>
+    /// Each picture's number above its image's, oldest first; one kept again leaves its old entry behind.
+    image_order: std.VecDeque<u64>
     image_px: u64
     /// Images the store has numbered since it last forgot them all.
     image_slots: u64
@@ -75,8 +80,9 @@ fn Cache.trim(mut c: Cache) {
         return
     }
     while c.image_px > KEPT_PIXELS {
-        let .Some(key) = c.image_order.pop_front() else { break }
-        c.forget(key)
+        let .Some(entry) = c.image_order.pop_front() else { break }
+        let key = (entry >> 32).to_u32()
+        if c.images.lookup(key) is .Some(k) { if k.img.id.to_u64() == entry & 0xffff_ffff { c.forget(key) } }
     }
     // The store never reuses a number, and each one costs a little even when its pixels are gone.
     if c.image_slots > 20_000 {
@@ -94,16 +100,37 @@ fn Cache.forget(mut c: Cache, key: u32) {
     c.image_px -= std.num.min(c.image_px, k.img.w.to_u64() * k.img.h.to_u64())
 }
 
+/// Keeps picture `k` as `num`, in place of the one kept under that number.
+fn Cache.keep(mut c: Cache, num: u32, k: Kept) {
+    c.forget(num)
+    c.image_px += k.img.w.to_u64() * k.img.h.to_u64()
+    c.image_order.push_back(num.to_u64() << 32 | k.img.id.to_u64())
+    c.images.insert(num, k)
+}
+
+/// Whether a picture that lands on `r`, upside down when `flip`, is to be kept at that size and that way up: one
+/// within twice that size either way. One that has that size and is upright is copied as it is.
+fn fits(pix: Pix, r: gfx.IRect, flip: bool) -> bool {
+    let w = r.width()
+    let h = r.height()
+    if pix.w < 2 || pix.h < 2 || w < 1 || h < 1 { return false }
+    if w == pix.w && h == pix.h { return flip }
+    pix.w <= w * 2 + 1 && w <= pix.w * 2 + 1 && pix.h <= h * 2 + 1 && h <= pix.h * 2 + 1 && w.to_i64() * h.to_i64() <= 16_000_000
+}
+
 /// The whole pixels the unit square lands on, edges moved outwards as mupdf does for images, when `m` only scales and
-/// moves it and keeps it upright.
-fn landing(m: gfx.Matrix) -> Option<gfx.IRect> {
-    if !m.is_scale_translate() || !(m.sx > 0.0) || !(m.sy < 0.0) { return .None }
+/// moves it and does not mirror it; and whether it lands upside down.
+fn landing(m: gfx.Matrix) -> Option<(gfx.IRect, bool)> {
+    if !m.is_scale_translate() || !(m.sx > 0.0) || !(m.sy < 0.0 || m.sy > 0.0) { return .None }
+    let flip = m.sy > 0.0
+    let top = if flip { m.ty } else { m.ty + m.sy }
+    let bottom = if flip { m.ty + m.sy } else { m.ty }
     let l = std.f32.floor(m.tx + 0.001)
-    let t = std.f32.floor(m.ty + m.sy + 0.001)
+    let t = std.f32.floor(top + 0.001)
     let w = std.num.max(std.f32.ceil(m.tx + m.sx - 0.001) - l, 1.0f32)
-    let h = std.num.max(std.f32.ceil(m.ty - 0.001) - t, 1.0f32)
+    let h = std.num.max(std.f32.ceil(bottom - 0.001) - t, 1.0f32)
     if !(l > -1.0e6 && l < 1.0e6 && t > -1.0e6 && t < 1.0e6 && w < 1.0e6 && h < 1.0e6) { return .None }
-    .Some(gfx.IRect { l: l.to_i32(), t: t.to_i32(), r: (l + w).to_i32(), b: (t + h).to_i32() })
+    .Some((gfx.IRect { l: l.to_i32(), t: t.to_i32(), r: (l + w).to_i32(), b: (t + h).to_i32() }, flip))
 }
 
 pub struct Interp {
@@ -136,6 +163,8 @@ pub struct Interp {
     xdict: Option<pdf.ObjId>
     xnames: Map<str, pdf.ObjId>
     xlists: u64
+    /// Pictures brought to a size in this draw: one that then lands at another size is kept as it is instead.
+    sized: Map<u32, u8>
 }
 
 const ID6: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -263,6 +292,7 @@ pub fn Interp.new(w: i32, h: i32) -> Interp {
         xdict: .None,
         xnames: Map.new(),
         xlists: 0,
+        sized: Map.new(),
     }
 }
 
@@ -549,7 +579,15 @@ fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
         let m = it.canvas.matrix()
         let sw = p.num_of(x, "Width", 1.0)?
         let sh = p.num_of(x, "Height", 1.0)?
-        let land = landing(m)
+        let landed = landing(m)
+        let land: Option<gfx.IRect> = match landed {
+            .Some((r, _)) => .Some(r),
+            .None => .None,
+        }
+        let flip = match landed {
+            .Some((_, f)) => f,
+            .None => false,
+        }
         let (dw, dh) = match land {
             .Some(r) => (r.width().to_f64(), r.height().to_f64()),
             .None => {
@@ -560,29 +598,43 @@ fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
         }
         let shrink = std.num.clamp(std.num.min(sw / dw, sh / dh).to_u64(), 1u64, 64u64)
         let fill = fill_word(it.gs.fill) | 0xff00_0000
+        // A picture that is upside down and was not turned over is drawn through the matrix.
+        let plain: Option<gfx.IRect> = if flip { .None } else { land }
         if num != 0 {
             if it.cache.images.lookup(num) is .Some(k) {
-                if (k.fill == 0 || k.fill == fill) && k.shrink <= shrink {
-                    it.place(k.img, land)
-                    return
+                if k.fill == 0 || k.fill == fill {
+                    if k.sized {
+                        if k.turned == flip && k.img.w.to_f64() == dw && k.img.h.to_f64() == dh && land is .Some(_) {
+                            it.place(k.img, land)
+                            return
+                        }
+                    } else if k.full || (k.img.w.to_f64() >= dw.floor() && k.img.h.to_f64() >= dh.floor()) {
+                        it.place(k.img, plain)
+                        return
+                    }
                 }
             }
         }
         match load_image(mut p, res, x, it.gs.fill, 0, shrink)? {
-            .Some(pix) => {
+            .Some(got) => {
                 let stencil = match p.get(x, "ImageMask")? {
                     .Some(v) => p.kind(v) is .Bool(true),
                     .None => false,
                 }
+                // Kept at the size it lands on, it is copied from then on.
+                let sized = match land {
+                    .Some(r) => fits(got, r, flip) && !(num != 0 && it.sized.contains(num)),
+                    .None => false,
+                }
+                let pix = if sized { fit_pix(got, dw.to_u64(), dh.to_u64(), flip) } else { got }
                 it.cache.image_slots += 1
                 let img = it.cache.store.image_of(pix.w, pix.h, if pix.opaque { ras.OPAQUE } else { ras.PREMULTIPLIED }, move pix.px)
                 if num != 0 {
-                    it.cache.forget(num)
-                    it.cache.images.insert(num, Kept { img, shrink, fill: if stencil { fill } else { 0 } })
-                    it.cache.image_order.push_back(num)
-                    it.cache.image_px += img.w.to_u64() * img.h.to_u64()
+                    let full = !sized && img.w.to_f64() >= sw && img.h.to_f64() >= sh
+                    it.cache.keep(num, Kept { img, full, fill: if stencil { fill } else { 0 }, sized, turned: sized && flip })
+                    if sized { it.sized.insert(num, 1) }
                 }
-                it.place(img, land)
+                it.place(img, if sized { land } else { plain })
                 if num == 0 { it.cache.store.free_image(img) }
             },
             .None => { it.stats.images += 1 },

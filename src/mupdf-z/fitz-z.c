@@ -24,14 +24,39 @@ static int re_enabled(void) {
   return on;
 }
 
+// Forgets `doc`. Call with the engine locked.
+static void re_forget(fz_document *doc) {
+  for (int i = 0; i < 8; i++)
+    if (re_docs[i].doc == doc) {
+      if (re_docs[i].handle) re_close(re_docs[i].handle);
+      re_docs[i].doc = NULL;
+      re_docs[i].handle = 0;
+    }
+}
+
 static void re_track(fz_document *doc, const char *filename) {
   if (!doc || !re_enabled()) return;
   pthread_mutex_lock(&re_mu);
   if (!re_entered) { blood_thread_enter(); re_entered = 1; }
-  int slot = re_next++ % 8;
-  if (re_docs[slot].handle) re_close(re_docs[slot].handle);
+  // A document that was dropped without being forgotten may have had this address.
+  re_forget(doc);
+  int slot = -1;
+  for (int i = 0; i < 8 && slot < 0; i++)
+    if (!re_docs[i].doc) slot = i;
+  if (slot < 0) {
+    slot = re_next++ % 8;
+    if (re_docs[slot].handle) re_close(re_docs[slot].handle);
+  }
   re_docs[slot].doc = doc;
   re_docs[slot].handle = re_open((const uint8_t *)filename, strlen(filename));
+  pthread_mutex_unlock(&re_mu);
+}
+
+static void re_untrack(fz_document *doc) {
+  if (!doc || !re_enabled()) return;
+  pthread_mutex_lock(&re_mu);
+  if (!re_entered) { blood_thread_enter(); re_entered = 1; }
+  re_forget(doc);
   pthread_mutex_unlock(&re_mu);
 }
 
@@ -114,6 +139,13 @@ fz_document *fz_open_document_z(fz_context *ctx, const char *filename) {
   re_track(doc, filename);
 #endif
   return doc;
+}
+
+void fz_drop_document_z(fz_context *ctx, fz_document *doc) {
+#ifdef RE_BLOOD
+  re_untrack(doc);
+#endif
+  fz_drop_document(ctx, doc);
 }
 
 int fz_count_pages_z(fz_context *ctx, fz_document *doc) {

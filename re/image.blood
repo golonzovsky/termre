@@ -202,6 +202,27 @@ fn row_words_bits(c0: u32, c1: u32, d: [u8], count: u64, mut out: [u32]) {
     }
 }
 
+/// The colours of one component of 2 or 4 bits.
+fn small_palette(cs: Cs, bpc: u64, invert: bool) -> Vec<u32> {
+    let top = (1u32 << bpc.to_u32()) - 1
+    let out: Vec<u32> = Vec.filled(top.to_u64() + 1, 0)
+    for i in 0..(top + 1) {
+        let v = if cs.kind == 3 { i } else { i * 255 / top }
+        out[i.to_u64()] = rgb_of(cs, [v, v, v, v], invert) | 0xff00_0000
+    }
+    out
+}
+
+/// One row of `count` pixels of one component of 2 or 4 bits as opaque words.
+fn row_words_small(pal: [u32], bpc: u64, d: [u8], count: u64, mut out: [u32]) {
+    let top = (1u32 << bpc.to_u32()) - 1
+    let per = 8 / bpc
+    for x in 0..count {
+        let sh = (8 - bpc - (x % per) * bpc).to_u32()
+        out[x] = pal[((d[x / per].to_u32() >> sh) & top).to_u64()]
+    }
+}
+
 /// Samples as opaque pixels, averaged over `f` by `f` blocks when `f` is more than 1.
 pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8], f: u64) -> Pix {
     let n = cs.n
@@ -212,10 +233,14 @@ pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8], f: 
     let row = (w * n * bpc + 7) / 8
     let used = ow * f
     let comp: Vec<u32> = Vec.filled(std.num.max(n, 4u64), 0)
-    let pal: Vec<u32> = if bpc == 8 && n > 0 && cs.kind != 1 && cs.kind != 2 { palette(cs, invert) } else { [] }
+    let small = n == 1 && (bpc == 2 || bpc == 4)
+    let pal: Vec<u32> = if bpc == 8 && n > 0 && cs.kind != 1 && cs.kind != 2 { palette(cs, invert) }
+        else if small { small_palette(cs, bpc, invert) }
+        else { [] }
     let two = bpc == 1 && n == 1
     let c0: u32 = if two { rgb_of(cs, [0u32], invert) | 0xff00_0000 } else { 0 }
     let c1: u32 = if two { rgb_of(cs, [if cs.kind == 3 { 1u32 } else { 255u32 }], invert) | 0xff00_0000 } else { 0 }
+    if two && f > 1 { return two_rgba(w, h, f, c0, c1, d) }
     let line: Vec<u32> = Vec.filled(if f > 1 { used } else { 0 }, 0)
     let sums: Vec<u32> = Vec.filled(if f > 1 { ow * 3 } else { 0 }, 0)
     let full = (f * f).to_u32()
@@ -228,11 +253,12 @@ pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8], f: 
                 let to = out.slice_mut(oy * ow, (oy + 1) * ow)
                 if whole && bpc == 8 && n > 0 { row_words(cs, pal, invert, d[base..(base + row)], used, mut to) }
                 else if whole && two { row_words_bits(c0, c1, d[base..(base + row)], used, mut to) }
+                else if whole && small { row_words_small(pal, bpc, d[base..(base + row)], used, mut to) }
                 else { row_words_any(cs, bpc, invert, d, base, used, mut comp, mut to) }
                 continue
             }
             if whole && bpc == 8 && n > 0 { row_words(cs, pal, invert, d[base..(base + row)], used, mut line[..]) }
-            else if whole && two { row_words_bits(c0, c1, d[base..(base + row)], used, mut line[..]) }
+            else if whole && small { row_words_small(pal, bpc, d[base..(base + row)], used, mut line[..]) }
             else { row_words_any(cs, bpc, invert, d, base, used, mut comp, mut line[..]) }
             let at: u64 = 0
             for k in 0..ow {
@@ -371,6 +397,96 @@ fn decode_jpeg(bytes: [u8], shrink: u64) -> Option<Pix> {
     .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: opaque_words(img.pixels, img.w.to_u64() * img.h.to_u64()) })
 }
 
+/// Adds to `sums` how many bits of one row are set, or clear unless `set`, in each run of `f`; `tail` masks the last
+/// byte. `sums` has room for the columns a whole last byte would reach.
+fn bit_sums(line: [u8], f: u64, set: bool, tail: u8, mut sums: Vec<u32>) {
+    let row = line.len()
+    // Column and place in it of the first bit of the byte, kept without dividing.
+    let col: u64 = 0
+    let rest: u64 = 0
+    for bx in 0..row {
+        let v = if set { line[bx] } else { ~line[bx] }
+        if bx + 1 == row { v &= tail }
+        if v != 0 {
+            if f == 2 {
+                let pairs = (v & 0x55) + ((v >> 1) & 0x55)
+                sums[bx * 4] += (pairs >> 6).to_u32()
+                sums[bx * 4 + 1] += ((pairs >> 4) & 3).to_u32()
+                sums[bx * 4 + 2] += ((pairs >> 2) & 3).to_u32()
+                sums[bx * 4 + 3] += (pairs & 3).to_u32()
+            } else if f == 4 {
+                sums[bx * 2] += std.u8.popcount(v >> 4).to_u32()
+                sums[bx * 2 + 1] += std.u8.popcount(v & 15).to_u32()
+            } else if f == 8 {
+                sums[bx] += std.u8.popcount(v).to_u32()
+            } else {
+                let k = col
+                let r = rest
+                for bit in 0..8u64 {
+                    sums[k] += ((v >> (7 - bit).to_u8()) & 1).to_u32()
+                    r += 1
+                    if r == f {
+                        r = 0
+                        k += 1
+                    }
+                }
+            }
+        }
+        rest += 8
+        while rest >= f {
+            rest -= f
+            col += 1
+        }
+    }
+}
+
+/// One-bit samples in two colours, a clear bit `c0` and a set one `c1`, averaged over whole `f` by `f` blocks; bits
+/// past the end of `d` read as clear.
+fn two_rgba(w: u64, h: u64, f: u64, c0: u32, c1: u32, d: [u8]) -> Pix {
+    let ow = w / f
+    let oh = h / f
+    let row = (w + 7) / 8
+    // The rarer kind of bit is the one counted, so that most bytes are skipped.
+    let ones: u64 = 0
+    let seen: u64 = 0
+    let step = std.num.max(d.len() / 8 / 512, 1u64) * 8
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        ones += std.u64.popcount(std.bytes.load_u64_le(d, at))
+        seen += 64
+        at += step
+    }
+    let set = ones * 2 <= seen
+    let none = if set { c0 } else { c1 }
+    let every = if set { c1 } else { c0 }
+    let full = f * f
+    let shade: Vec<u32> = Vec.filled(full + 1, 0)
+    for k in 0..(full + 1) {
+        let v: u32 = 0xff00_0000
+        for sh in [0u32, 8, 16] { v |= ((((none >> sh) & 255).to_u64() * (full - k) + ((every >> sh) & 255).to_u64() * k) / full).to_u32() << sh }
+        shade[k] = v
+    }
+    let sums: Vec<u32> = Vec.filled((w + f - 1) / f + 8, 0)
+    let pad: Vec<u8> = Vec.filled(row, 0)
+    let out: Vec<u32> = Vec.filled(ow * oh, 0)
+    let tail: u8 = if w % 8 == 0 { 255 } else { (0xff00u32 >> (w % 8).to_u32()).to_u8() }
+    for oy in 0..oh {
+        for k in 0..ow { sums[k] = 0 }
+        for y in (oy * f)..(oy * f + f) {
+            let base = y * row
+            if base + row <= d.len() {
+                bit_sums(d[base..(base + row)], f, set, tail, mut sums)
+            } else {
+                for i in 0..row { pad[i] = at_or(d, base + i).to_u8() }
+                bit_sums(pad[..], f, set, tail, mut sums)
+            }
+        }
+        let to = out.slice_mut(oy * ow, (oy + 1) * ow)
+        for k in 0..ow { to[k] = shade[sums[k].to_u64()] }
+    }
+    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out }
+}
+
 /// One-bit samples averaged over `f` by `f` blocks: a stencil in `fill` when `mask`, else grey. A clear bit is ink
 /// unless `invert`.
 pub fn bits_rgba(w: u64, h: u64, f: u64, mask: bool, invert: bool, d: [u8], fill: gfx.Color) -> Pix {
@@ -393,49 +509,74 @@ pub fn bits_rgba(w: u64, h: u64, f: u64, mask: bool, invert: bool, d: [u8], fill
         for y in (oy * f)..std.num.min(h, (oy + 1) * f) {
             let base = y * row
             if base + row > d.len() { break }
-            let line = d[base..(base + row)]
-            // Column and place in it of the first bit of the byte, kept without dividing.
-            let col: u64 = 0
-            let rest: u64 = 0
-            for bx in 0..row {
-                let v = if invert { line[bx] } else { ~line[bx] }
-                if bx + 1 == row { v &= tail }
-                if v != 0 {
-                    if f == 2 {
-                        let pairs = (v & 0x55) + ((v >> 1) & 0x55)
-                        sums[bx * 4] += (pairs >> 6).to_u32()
-                        sums[bx * 4 + 1] += ((pairs >> 4) & 3).to_u32()
-                        sums[bx * 4 + 2] += ((pairs >> 2) & 3).to_u32()
-                        sums[bx * 4 + 3] += (pairs & 3).to_u32()
-                    } else if f == 4 {
-                        sums[bx * 2] += std.u8.popcount(v >> 4).to_u32()
-                        sums[bx * 2 + 1] += std.u8.popcount(v & 15).to_u32()
-                    } else if f == 8 {
-                        sums[bx] += std.u8.popcount(v).to_u32()
-                    } else {
-                        let k = col
-                        let r = rest
-                        for bit in 0..8u64 {
-                            sums[k] += ((v >> (7 - bit).to_u8()) & 1).to_u32()
-                            r += 1
-                            if r == f {
-                                r = 0
-                                k += 1
-                            }
-                        }
-                    }
-                }
-                rest += 8
-                while rest >= f {
-                    rest -= f
-                    col += 1
-                }
-            }
+            bit_sums(d[base..(base + row)], f, invert, tail, mut sums)
         }
         let to = out.slice_mut(oy * ow, (oy + 1) * ow)
         for k in 0..ow { to[k] = shade[sums[k].to_u64()] }
     }
     Pix { w: ow.to_i32(), h: oh.to_i32(), px: out, opaque: !mask }
+}
+
+/// Where each of `to` pixels starts reading among `from`, and how much of the next one it takes, out of 256.
+fn fit_steps(from: u64, to: u64) -> (Vec<u32>, Vec<u32>) {
+    let at: Vec<u32> = Vec.filled(to, 0)
+    let part: Vec<u32> = Vec.filled(to, 0)
+    for i in 0..to {
+        let pos = std.num.clamp(((2 * i + 1) * from * 128 / to).to_i64() - 128, 0i64, ((from - 1) * 256).to_i64()).to_u64()
+        let k = pos >> 8
+        if k + 1 >= from {
+            at[i] = (from - 2).to_u32()
+            part[i] = 256
+        } else {
+            at[i] = k.to_u32()
+            part[i] = (pos & 255).to_u32()
+        }
+    }
+    (at, part)
+}
+
+/// `p` at `ow` by `oh` pixels, as drawing it smoothly at that size gives: each pixel weighed from the four around its
+/// centre; with `flip`, the last row first. `p` is at least 2 by 2.
+@overflow(wrap)
+pub fn fit_pix(p: Pix, ow: u64, oh: u64, flip: bool) -> Pix {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let (xs, xw) = fit_steps(w, ow)
+    let (ys, yw) = fit_steps(h, oh)
+    let out: Vec<u32> = Vec.filled(ow * oh, 0)
+    let src = p.px.view_of()
+    let lanes: u64 = 0x00ff_00ff_00ff_00ff
+    let half: u64 = 0x0080_0080_0080_0080
+    for y in 0..oh {
+        let row = if flip { oh - 1 - y } else { y }
+        let from = ys[row].to_u64() * w
+        let top = src[from..(from + w)]
+        let low = src[(from + w)..(from + 2 * w)]
+        let f = yw[row].to_u64()
+        let to = out.slice_mut(y * ow, (y + 1) * ow)
+        for x in 0..ow {
+            let i = xs[x].to_u64()
+            let a = top[i]
+            let b = top[i + 1]
+            let c = low[i]
+            let d = low[i + 1]
+            // Flat paper and flat ink need no weighing.
+            if a == b && a == c && a == d {
+                to[x] = a
+                continue
+            }
+            let g = xw[x].to_u64()
+            let a4 = a.to_u64() & 0x00ff_00ff | (a.to_u64() & 0xff00_ff00) << 24
+            let b4 = b.to_u64() & 0x00ff_00ff | (b.to_u64() & 0xff00_ff00) << 24
+            let c4 = c.to_u64() & 0x00ff_00ff | (c.to_u64() & 0xff00_ff00) << 24
+            let d4 = d.to_u64() & 0x00ff_00ff | (d.to_u64() & 0xff00_ff00) << 24
+            let up = (a4 * (256 - g) + b4 * g + half) >> 8 & lanes
+            let dn = (c4 * (256 - g) + d4 * g + half) >> 8 & lanes
+            let v = (up * (256 - f) + dn * f + half) >> 8 & lanes
+            to[x] = (v & 0x00ff_00ff | v >> 24 & 0xff00_ff00).to_u32()
+        }
+    }
+    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out, opaque: p.opaque }
 }
 
 /// `p` averaged over `f` by `f` blocks.
