@@ -535,14 +535,38 @@ fn fit_steps(from: u64, to: u64) -> (Vec<u32>, Vec<u32>) {
     (at, part)
 }
 
+/// Whether most of `p` is flat, each pixel the same as the ones after and below it, going by a thousand of them.
+fn mostly_flat(p: Pix) -> bool {
+    let w = p.w.to_u64()
+    let src = p.px.view_of()
+    let end = src.len() - w - 1
+    let step = std.num.max(end / 1024, 1u64)
+    if step % w == 0 { step += 1 }
+    let flat: u64 = 0
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        let v = src[at]
+        if v == src[at + 1] && v == src[at + w] && v == src[at + w + 1] { flat += 1 }
+        seen += 1
+        at += step
+    }
+    flat * 4 >= seen * 3
+}
+
 /// `p` at `ow` by `oh` pixels, as drawing it smoothly at that size gives: each pixel weighed from the four around its
 /// centre; with `flip`, the last row first. `p` is at least 2 by 2.
-@overflow(wrap)
 pub fn fit_pix(p: Pix, ow: u64, oh: u64, flip: bool) -> Pix {
+    if mostly_flat(p) { fit_flat(p, ow, oh, flip) } else { fit_rows(p, ow, oh, flip) }
+}
+
+/// `fit_pix` pixel by pixel, which costs nothing where the four are the same. It and `fit_rows` differ by a level or
+/// two at most.
+@overflow(wrap)
+fn fit_flat(p: Pix, ow: u64, oh: u64, flip: bool) -> Pix {
     let w = p.w.to_u64()
-    let h = p.h.to_u64()
     let (xs, xw) = fit_steps(w, ow)
-    let (ys, yw) = fit_steps(h, oh)
+    let (ys, yw) = fit_steps(p.h.to_u64(), oh)
     let out: Vec<u32> = Vec.filled(ow * oh, 0)
     let src = p.px.view_of()
     let lanes: u64 = 0x00ff_00ff_00ff_00ff
@@ -560,7 +584,6 @@ pub fn fit_pix(p: Pix, ow: u64, oh: u64, flip: bool) -> Pix {
             let b = top[i + 1]
             let c = low[i]
             let d = low[i + 1]
-            // Flat paper and flat ink need no weighing.
             if a == b && a == c && a == d {
                 to[x] = a
                 continue
@@ -579,6 +602,44 @@ pub fn fit_pix(p: Pix, ow: u64, oh: u64, flip: bool) -> Pix {
     Pix { w: ow.to_i32(), h: oh.to_i32(), px: out, opaque: p.opaque }
 }
 
+/// `fit_pix` row by row, which costs less where the four differ.
+@overflow(wrap)
+fn fit_rows(p: Pix, ow: u64, oh: u64, flip: bool) -> Pix {
+    let w = p.w.to_u64()
+    let (xs, xw) = fit_steps(w, ow)
+    let (ys, yw) = fit_steps(p.h.to_u64(), oh)
+    let out: Vec<u32> = Vec.filled(ow * oh, 0)
+    let src = p.px.view_of()
+    let pair: u32 = 0x00ff_00ff
+    let half: u32 = 0x0080_0080
+    // The two rows around a centre weighed into one, a pixel's first and third byte apart from its second and fourth.
+    let even_row: Vec<u32> = Vec.filled(w, 0)
+    let odd_row: Vec<u32> = Vec.filled(w, 0)
+    let even = even_row.slice_mut(0, w)
+    let odd = odd_row.slice_mut(0, w)
+    for y in 0..oh {
+        let row = if flip { oh - 1 - y } else { y }
+        let from = ys[row].to_u64() * w
+        let top = src[from..(from + w)]
+        let low = src[(from + w)..(from + 2 * w)]
+        let f = yw[row]
+        let e = 256 - f
+        for i in 0..w {
+            let a = top[i]
+            let c = low[i]
+            even[i] = ((a & pair) * e + (c & pair) * f + half) >> 8 & pair
+            odd[i] = ((a >> 8 & pair) * e + (c >> 8 & pair) * f + half) >> 8 & pair
+        }
+        let to = out.slice_mut(y * ow, (y + 1) * ow)
+        for x in 0..ow {
+            let i = xs[x].to_u64()
+            let g = xw[x]
+            to[x] = ((even[i] * (256 - g) + even[i + 1] * g + half) >> 8 & pair) | ((odd[i] * (256 - g) + odd[i + 1] * g + half) >> 8 & pair) << 8
+        }
+    }
+    Pix { w: ow.to_i32(), h: oh.to_i32(), px: out, opaque: p.opaque }
+}
+
 /// `p` averaged over `f` by `f` blocks.
 pub fn shrink_pix(p: Pix, f: u64) -> Pix {
     let w = p.w.to_u64()
@@ -587,9 +648,27 @@ pub fn shrink_pix(p: Pix, f: u64) -> Pix {
     let ow = w / f
     let oh = h / f
     let out: Vec<u32> = Vec.filled(ow * oh, 0)
+    let src = p.px.view_of()
+    if f == 2 {
+        let pair: u32 = 0x00ff_00ff
+        for oy in 0..oh {
+            let top = src[(oy * 2 * w)..(oy * 2 * w + ow * 2)]
+            let low = src[((oy * 2 + 1) * w)..((oy * 2 + 1) * w + ow * 2)]
+            let to = out.slice_mut(oy * ow, (oy + 1) * ow)
+            for ox in 0..ow {
+                let a = top[ox * 2]
+                let b = top[ox * 2 + 1]
+                let c = low[ox * 2]
+                let d = low[ox * 2 + 1]
+                let even = (a & pair) + (b & pair) + (c & pair) + (d & pair)
+                let odd = (a >> 8 & pair) + (b >> 8 & pair) + (c >> 8 & pair) + (d >> 8 & pair)
+                to[ox] = (even >> 2 & pair) | (odd >> 2 & pair) << 8
+            }
+        }
+        return Pix { w: ow.to_i32(), h: oh.to_i32(), px: out, opaque: p.opaque }
+    }
     let sums: Vec<u32> = Vec.filled(ow * 4, 0)
     let full = (f * f).to_u32()
-    let src = p.px.view_of()
     for oy in 0..oh {
         for k in 0..(ow * 4) { sums[k] = 0 }
         for y in (oy * f)..((oy + 1) * f) {
@@ -717,8 +796,18 @@ fn apply_alpha(mut pix: Pix, m: Pix, ch: u64) {
     pix.opaque = false
 }
 
+/// The reduction `load_image` makes of `shrink` for image `x`: a JPEG is decoded at a half, a quarter or an eighth, so
+/// the reductions between those give one picture.
+pub fn reduction(mut p: Pdf, x: pdf.ObjId, shrink: u64) -> u64 fails { pdf.Error } {
+    if shrink < 2 || shrink >= 16 { return shrink }
+    let fl = filter_names(mut p, x)?
+    if !(fl.len() == 1 && (fl[0] == "DCTDecode" || fl[0] == "DCT")) { return shrink }
+    if shrink >= 8 { 8 } else if shrink >= 4 { 4 } else { 2 }
+}
+
 /// The picture of image `x`; `shrink` says how many of its pixels fall on one drawn pixel, so less can be kept.
-pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Color, depth: u64, shrink: u64) -> Option<Pix> fails { pdf.Error } {
+/// `bits`, when not empty, is the decoded stream of `x`, a one-bit picture; and such a picture leaves its own there.
+pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Color, depth: u64, shrink: u64, mut bits: Vec<u8>) -> Option<Pix> fails { pdf.Error } {
     let w = p.num_of(x, "Width", 0.0)?.to_u64()
     let h = p.num_of(x, "Height", 0.0)?.to_u64()
     if w == 0 || h == 0 || w * h > 100_000_000 { return .None }
@@ -743,13 +832,14 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
                 if !(f == "FlateDecode" || f == "Fl" || f == "ASCIIHexDecode" || f == "AHx") { return .None }
             }
         }
-        let data: Vec<u8> = if fax { fax_data(mut p, x, w, h)? } else if jb { jbig2_data(mut p, x, w, h)? } else { p.stream(x)? }
+        let data: Vec<u8> = if bits.len() > 0 { std.mem.take(mut bits) } else if fax { fax_data(mut p, x, w, h)? } else if jb { jbig2_data(mut p, x, w, h)? } else { p.stream(x)? }
         if data.len() == 0 { return .None }
         let inv = inverted(mut p, x)?
         let plain = shrink > 1 && p.get(x, "SMask")? is .None && p.get(x, "Mask")? is .None
         if mask {
-            if plain { return .Some(bits_rgba(w, h, shrink, true, inv, data, fill)) }
-            pix = .Some(mask_rgba(w, h, inv, data, fill))
+            pix = .Some(if plain { bits_rgba(w, h, shrink, true, inv, data, fill) } else { mask_rgba(w, h, inv, data, fill) })
+            bits = move data
+            if plain { return pix }
         } else {
             let bpc = p.num_of(x, "BitsPerComponent", 8.0)?.to_u64()
             if !(bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16) { return .None }
@@ -757,17 +847,21 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
                 .Some(c) => colorspace(mut p, res, c, 0)?,
                 .None => cs_simple(0),
             }
-            if plain && bpc == 1 && cs.kind == 0 { return .Some(bits_rgba(w, h, shrink, false, inv, data, fill)) }
-            pix = .Some(samples_rgba(cs, w, h, bpc, inv, data, shrink))
+            let grey = plain && bpc == 1 && cs.kind == 0
+            pix = .Some(if grey { bits_rgba(w, h, shrink, false, inv, data, fill) } else { samples_rgba(cs, w, h, bpc, inv, data, shrink) })
+            if bpc == 1 { bits = move data }
+            if grey { return pix }
         }
     }
     let .Some(out) = pix else { return .None }
     if depth == 0 && !mask {
         if p.get(x, "SMask")? is .Some(s) {
-            if load_image(mut p, res, s, fill, 1, shrink)? is .Some(m) { apply_alpha(mut out, m, 0) }
+            let none: Vec<u8> = []
+            if load_image(mut p, res, s, fill, 1, shrink, mut none)? is .Some(m) { apply_alpha(mut out, m, 0) }
         } else if p.get(x, "Mask")? is .Some(s) {
             if p.kind(s) is .Stream { .. } {
-                if load_image(mut p, res, s, fill, 1, shrink)? is .Some(m) { apply_alpha(mut out, m, 3) }
+                let none: Vec<u8> = []
+                if load_image(mut p, res, s, fill, 1, shrink, mut none)? is .Some(m) { apply_alpha(mut out, m, 3) }
             }
         }
     }

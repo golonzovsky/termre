@@ -47,6 +47,18 @@ struct Kept {
     turned: bool = false
 }
 
+/// What a picture is made from at another size: the decoded picture as `load_image` gave it, with `fill` as in
+/// `Kept`; or, for a picture of one bit a sample, its decoded stream, which is far smaller.
+struct Source {
+    pix: Pix
+    bits: Vec<u8>
+    fill: u32 = 0
+    stamp: u32 = 0
+}
+
+/// What keeping it costs, in pixels.
+fn Source.cost(s: Source) -> u64 { s.pix.w.to_u64() * s.pix.h.to_u64() + s.bits.len() / 4 }
+
 /// What drawing one page of a document leaves behind that the next page can use.
 pub struct Cache {
     store: ras.Store
@@ -62,15 +74,24 @@ pub struct Cache {
     image_px: u64
     /// Images the store has numbered since it last forgot them all.
     image_slots: u64
+    /// The decoded pictures that the newest ones brought to a size were made from, by `source_key`: a draw at
+    /// another size starts from these instead of decoding again.
+    sources: Map<u64, Source>
+    /// Each one's key and stamp, oldest first.
+    source_order: std.VecDeque<(u64, u32)>
+    source_px: u64
+    source_stamp: u32
     glyphs: ras.Cache
 }
 
 pub fn Cache.new() -> Cache {
-    Cache { store: ras.Store.new(), fonts: [], font_ids: Map.new(), glyph_ids: Map.new(), glyph_paths: [], images: Map.new(), image_order: std.VecDeque.new(), image_px: 0, image_slots: 0, glyphs: ras.Cache.new() }
+    Cache { store: ras.Store.new(), fonts: [], font_ids: Map.new(), glyph_ids: Map.new(), glyph_paths: [], images: Map.new(), image_order: std.VecDeque.new(), image_px: 0, image_slots: 0, sources: Map.new(), source_order: std.VecDeque.new(), source_px: 0, source_stamp: 0, glyphs: ras.Cache.new() }
 }
 
-/// Pixels of decoded pictures a document keeps: a quarter of a gigabyte, what mupdf's store holds by default.
-const KEPT_PIXELS: u64 = 64_000_000
+/// Pixels of pictures a document keeps ready to draw, and of decoded ones it keeps to make those from: a quarter of
+/// a gigabyte together, what mupdf's store holds by default.
+const KEPT_PIXELS: u64 = 48_000_000
+const SOURCE_PIXELS: u64 = 16_000_000
 
 /// Lets go of the oldest decoded pictures once they add up to more than `KEPT_PIXELS`.
 fn Cache.trim(mut c: Cache) {
@@ -106,6 +127,67 @@ fn Cache.keep(mut c: Cache, num: u32, k: Kept) {
     c.image_px += k.img.w.to_u64() * k.img.h.to_u64()
     c.image_order.push_back(num.to_u64() << 32 | k.img.id.to_u64())
     c.images.insert(num, k)
+}
+
+/// The key of object `num` decoded and reduced `by` times, which is at most 64; and with 0 of its decoded stream.
+fn source_key(num: u32, by: u64) -> u64 { num.to_u64() << 8 | by }
+
+/// What is kept as `key`, taken out, when it serves a picture painted in `fill`.
+fn Cache.borrow(mut c: Cache, key: u64, fill: u32) -> Option<Source> {
+    let same = match c.sources.get_view(key) {
+        .Some(s) => s.fill == 0 || s.fill == fill,
+        .None => false,
+    }
+    if !same { return .None }
+    let .Some(s) = c.sources.remove(key) else { return .None }
+    c.source_px -= std.num.min(c.source_px, s.cost())
+    .Some(s)
+}
+
+/// Keeps `src` as `key`, and lets go of the oldest ones past `SOURCE_PIXELS`. A small one is not kept: it is decoded
+/// again in no time.
+@overflow(wrap)
+fn Cache.lend(mut c: Cache, key: u64, move src: Source) {
+    let n = src.cost()
+    if n < 4096 || n > SOURCE_PIXELS { return }
+    if c.sources.remove(key) is .Some(old) { c.source_px -= std.num.min(c.source_px, old.cost()) }
+    c.source_stamp += 1
+    c.source_px += n
+    c.source_order.push_back((key, c.source_stamp))
+    src.stamp = c.source_stamp
+    c.sources.insert(key, move src)
+    while c.source_px > SOURCE_PIXELS {
+        let .Some((old, stamp)) = c.source_order.pop_front() else { break }
+        if c.live(old, stamp) {
+            if c.sources.remove(old) is .Some(gone) { c.source_px -= std.num.min(c.source_px, gone.cost()) }
+        }
+    }
+    // One taken out and kept again leaves its old entry behind.
+    if c.source_order.len() > c.sources.len() * 2 + 256 {
+        for _ in 0..c.source_order.len() {
+            let .Some((old, stamp)) = c.source_order.pop_front() else { break }
+            if c.live(old, stamp) { c.source_order.push_back((old, stamp)) }
+        }
+    }
+}
+
+/// The reduction, below `by`, of the least detailed picture of `num` that is kept with more detail than that.
+fn Cache.finer(c: Cache, num: u32, by: u64, fill: u32) -> u64 {
+    let b = by
+    while b > 1 {
+        b -= 1
+        if c.sources.get_view(source_key(num, b)) is .Some(s) {
+            if s.pix.px.len() > 0 && (s.fill == 0 || s.fill == fill) { return b }
+        }
+    }
+    0
+}
+
+fn Cache.live(c: Cache, key: u64, stamp: u32) -> bool {
+    match c.sources.get_view(key) {
+        .Some(s) => s.stamp == stamp,
+        .None => false,
+    }
 }
 
 /// Whether a picture that lands on `r`, upside down when `flip`, is to be kept at that size and that way up: one
@@ -615,7 +697,34 @@ fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
                 }
             }
         }
-        match load_image(mut p, res, x, it.gs.fill, 0, shrink)? {
+        let by = reduction(mut p, x, shrink)?
+        // Made from what is kept when that can be: the picture decoded like this, a one-bit picture's decoded stream,
+        // or a more detailed picture, averaged when it has twice the detail or more.
+        let from = by
+        let decoded: Option<Pix> = .None
+        let bits: Vec<u8> = []
+        if num != 0 {
+            if it.cache.borrow(source_key(num, by), fill) is .Some(s) {
+                decoded = .Some(s.pix)
+            } else if it.cache.borrow(source_key(num, 0), 0) is .Some(s) {
+                bits = s.bits
+            } else {
+                let b = it.cache.finer(num, by, fill)
+                if b > 0 && by / b < 2 {
+                    if it.cache.borrow(source_key(num, b), fill) is .Some(s) {
+                        decoded = .Some(s.pix)
+                        from = b
+                    }
+                } else if b > 0 {
+                    if it.cache.sources.get_view(source_key(num, b)) is .Some(s) { decoded = .Some(shrink_pix(s.pix, by / b)) }
+                }
+            }
+        }
+        if decoded is .None {
+            decoded = load_image(mut p, res, x, it.gs.fill, 0, by, mut bits)?
+            if num != 0 { it.cache.lend(source_key(num, 0), Source { pix: Pix { w: 0, h: 0, px: [] }, bits: move bits }) }
+        }
+        match move decoded {
             .Some(got) => {
                 let stencil = match p.get(x, "ImageMask")? {
                     .Some(v) => p.kind(v) is .Bool(true),
@@ -626,16 +735,27 @@ fn Interp.xobject(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str)
                     .Some(r) => fits(got, r, flip) && !(num != 0 && it.sized.contains(num)),
                     .None => false,
                 }
-                let pix = if sized { fit_pix(got, dw.to_u64(), dh.to_u64(), flip) } else { got }
+                let kept_fill = if stencil { fill } else { 0 }
                 it.cache.image_slots += 1
-                let img = it.cache.store.image_of(pix.w, pix.h, if pix.opaque { ras.OPAQUE } else { ras.PREMULTIPLIED }, move pix.px)
-                if num != 0 {
-                    let full = !sized && img.w.to_f64() >= sw && img.h.to_f64() >= sh
-                    it.cache.keep(num, Kept { img, full, fill: if stencil { fill } else { 0 }, sized, turned: sized && flip })
-                    if sized { it.sized.insert(num, 1) }
+                if sized {
+                    let pix = fit_pix(got, dw.to_u64(), dh.to_u64(), flip)
+                    let img = it.cache.store.image_of(pix.w, pix.h, if pix.opaque { ras.OPAQUE } else { ras.PREMULTIPLIED }, move pix.px)
+                    if num != 0 {
+                        it.cache.keep(num, Kept { img, full: false, fill: kept_fill, sized: true, turned: flip })
+                        it.cache.lend(source_key(num, from), Source { pix: move got, bits: [], fill: kept_fill })
+                        it.sized.insert(num, 1)
+                    }
+                    it.place(img, land)
+                    if num == 0 { it.cache.store.free_image(img) }
+                } else {
+                    let img = it.cache.store.image_of(got.w, got.h, if got.opaque { ras.OPAQUE } else { ras.PREMULTIPLIED }, move got.px)
+                    if num != 0 {
+                        let full = img.w.to_f64() >= sw && img.h.to_f64() >= sh
+                        it.cache.keep(num, Kept { img, full, fill: kept_fill })
+                    }
+                    it.place(img, plain)
+                    if num == 0 { it.cache.store.free_image(img) }
                 }
-                it.place(img, if sized { land } else { plain })
-                if num == 0 { it.cache.store.free_image(img) }
             },
             .None => { it.stats.images += 1 },
         }

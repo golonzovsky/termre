@@ -142,9 +142,9 @@ test "a picture brought to a size is weighed from the four pixels around each ce
         px.push(a << 24 | d[i * 4].to_u32() * a / 255 | (d[i * 4 + 1].to_u32() * a / 255) << 8 | (d[i * 4 + 2].to_u32() * a / 255) << 16)
     }
     let p = Pix { w: 9, h: 7, px: px.clone(), opaque: false }
-    for size in [(6u64, 5u64), (9, 7), (5, 4), (8, 7), (9, 4)] {
-        let (ow, oh) = size
-        let got = fit_pix(p, ow, oh, false)
+    assert !mostly_flat(p)
+    for (ow, oh, flat) in [(6u64, 5u64, false), (9, 7, false), (5, 4, false), (8, 7, false), (9, 4, false), (6, 5, true), (9, 7, true), (5, 4, true), (12, 13, true), (12, 13, false)] {
+        let got = if flat { fit_flat(p, ow, oh, false) } else { fit_rows(p, ow, oh, false) }
         assert got.w.to_u64() == ow && got.h.to_u64() == oh && !got.opaque && got.px.len() == ow * oh
         for y in 0..oh {
             let fy = std.num.clamp((y.to_f64() + 0.5) * 7.0 / oh.to_f64() - 0.5, 0.0f64, 6.0f64)
@@ -165,12 +165,36 @@ test "a picture brought to a size is weighed from the four pixels around each ce
             }
         }
     }
-    assert fit_pix(p, 9, 7, false).px == px
+    assert fit_flat(p, 9, 7, false).px == px && fit_rows(p, 9, 7, false).px == px
+    assert fit_pix(p, 6, 5, false).px == fit_rows(p, 6, 5, false).px && fit_rows(p, 6, 5, false).px != fit_flat(p, 6, 5, false).px
     // Turned over, it has the same rows, the last one first.
-    let up = fit_pix(p, 6, 5, false)
-    let down = fit_pix(p, 6, 5, true)
-    for y in 0..5u64 { assert down.px[(y * 6)..(y * 6 + 6)] == up.px[((4 - y) * 6)..((4 - y) * 6 + 6)] }
-    let flat = fit_pix(Pix { w: 4, h: 4, px: Vec.filled(16, 0xFF12_3456u32), opaque: true }, 3, 2, false)
-    assert flat.opaque && flat.px.len() == 6
-    for v in flat.px { assert v == 0xFF12_3456u32 }
+    for (up, down) in [(fit_flat(p, 6, 5, false), fit_flat(p, 6, 5, true)), (fit_rows(p, 6, 5, false), fit_rows(p, 6, 5, true))] {
+        for y in 0..5u64 { assert down.px[(y * 6)..(y * 6 + 6)] == up.px[((4 - y) * 6)..((4 - y) * 6 + 6)] }
+    }
+    let plain = Pix { w: 4, h: 4, px: Vec.filled(16, 0xFF12_3456u32), opaque: true }
+    for even in [fit_flat(plain, 3, 2, false), fit_rows(plain, 3, 2, false)] {
+        assert even.opaque && even.px.len() == 6
+        for v in even.px { assert v == 0xFF12_3456u32 }
+    }
+    // A page of ink on paper, with a small photograph, is flat nearly everywhere, and is worked pixel by pixel.
+    let page: Vec<u32> = Vec.filled(64 * 64, 0xFFFF_FFFFu32)
+    for y in 20..24u64 {
+        for x in 8..56u64 { page[y * 64 + x] = 0xFF00_0000 }
+    }
+    for y in 40..49u64 {
+        for x in 30..39u64 { page[y * 64 + x] = 0xFF00_0000 | d[(y - 40) * 9 + x - 30].to_u32() * 0x01_0101 }
+    }
+    let sheet = Pix { w: 64, h: 64, px: move page, opaque: true }
+    assert mostly_flat(sheet)
+    let one = fit_pix(sheet, 40, 40, false)
+    let other = fit_rows(sheet, 40, 40, false)
+    assert one.px == fit_flat(sheet, 40, 40, false).px && one.px != other.px
+    for i in 0..1600u64 {
+        for c in [0u32, 8, 16, 24] {
+            let u = one.px[i] >> c & 255
+            let v = other.px[i] >> c & 255
+            assert u <= v + 2 && v <= u + 2
+        }
+    }
+    assert one.px[0] == 0xFFFF_FFFFu32 && one.px[13 * 40 + 20] == 0xFF00_0000u32
 }

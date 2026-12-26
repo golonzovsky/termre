@@ -291,3 +291,174 @@ test "a picture is found by name among many, the first of a name twice" {
         }
     }
 }
+
+/// 192 by 192 samples, smooth: red grows to the right, blue falls from the top.
+priv fn wide_ramp() -> str {
+    let hex = ""
+    for j in 0..192u64 {
+        for i in 0..192u64 { hex.push(std.text.fmt_hex_u64_upper((i + j / 4) << 16 | ((i + j) / 2) << 8 | (255 - j), 6)) }
+    }
+    hex_image(192, 192, "/ColorSpace /DeviceRGB /BitsPerComponent 8", hex)
+}
+
+/// How many levels the pages differ by at most, and in how many pixels.
+priv fn apart(a: Shot, b: Shot) -> (u32, u64) {
+    let worst: u32 = 0
+    let count: u64 = 0
+    if a.w != b.w || a.h != b.h { return (255, 1) }
+    for j in 0..a.h.to_u64() {
+        let x = a.row(j)
+        let y = b.row(j)
+        for i in 0..a.w.to_u64() {
+            if x[i] == y[i] { continue }
+            count += 1
+            for c in [0u32, 8, 16] {
+                let u = x[i] >> c & 255
+                let v = y[i] >> c & 255
+                worst = std.num.max(worst, if u > v { u - v } else { v - u })
+            }
+        }
+    }
+    (worst, count)
+}
+
+test "a picture drawn at another size is made from the one decoded before" {
+    provide { std.sys.Host } {
+        let p = Pdf.open(page_pdf_with("200", "200", "q 120 0 0 120 40 40 cm /P Do Q", "/XObject << /P 5 0 R >>", [wide_ramp()]))?
+        let cache = Cache.new()
+        let _ = render_page(mut p, mut cache, 0, 1.0)?
+        let .Some(kept) = cache.images.lookup(5) else { assert false; return }
+        assert kept.sized && kept.img.w == 120 && kept.img.h == 120
+        assert cache.sources.len() == 1 && cache.sources.contains(source_key(5, 1)) && cache.source_px == 192 * 192
+        // Larger and smaller with the same reduction: the same pixels as a first draw at that size.
+        for zoom in [1.25f64, 0.9, 1.0] {
+            let warm = render_page(mut p, mut cache, 0, zoom)?
+            let cold = Cache.new()
+            let fresh = render_page(mut p, mut cold, 0, zoom)?
+            assert apart(warm, fresh) == (0, 0)
+            assert cache.sources.len() == 1 && cache.source_px == 192 * 192
+        }
+        // A third of the size: the samples averaged in threes, as decoding them so gives; both are kept.
+        let warm = render_page(mut p, mut cache, 0, 0.5)?
+        let cold = Cache.new()
+        let fresh = render_page(mut p, mut cold, 0, 0.5)?
+        assert apart(warm, fresh) == (0, 0)
+        assert cache.sources.len() == 2 && cache.sources.contains(source_key(5, 3)) && cache.source_px == 192 * 192 + 64 * 64
+        assert cold.sources.len() == 1 && cold.sources.contains(source_key(5, 3))
+        // What is kept is what is drawn: a green picture in its place shows at the next size.
+        cache.lend(source_key(5, 1), Source { pix: Pix { w: 192, h: 192, px: Vec.filled(192 * 192, 0xFF00FF00u32) }, bits: [] })
+        let green = render_page(mut p, mut cache, 0, 1.5)?
+        assert green.row(150)[150] == 0xFF00FF00u32 && green.row(61)[61] == 0xFF00FF00u32 && green.row(58)[150] == 0xFFFFFFFFu32
+        // And averaged in threes for a third of the size.
+        let other = Cache.new()
+        let _ = render_page(mut p, mut other, 0, 1.0)?
+        other.lend(source_key(5, 1), Source { pix: Pix { w: 192, h: 192, px: Vec.filled(192 * 192, 0xFF00FF00u32) }, bits: [] })
+        let small = render_page(mut p, mut other, 0, 0.5)?
+        assert small.row(50)[50] == 0xFF00FF00u32 && small.row(21)[21] == 0xFF00FF00u32 && small.row(18)[50] == 0xFFFFFFFFu32
+        assert other.sources.len() == 2 && other.sources.contains(source_key(5, 3))
+    }
+}
+
+test "a JPEG is reduced by halves, other pictures by any number" {
+    provide { std.sys.Host } {
+        let jpeg = "<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length 2 >>\nstream\nxx\nendstream"
+        let plain = hex_image(1, 1, "/ColorSpace /DeviceRGB /BitsPerComponent 8", "000000")
+        let p = Pdf.open(page_pdf_with("20", "20", "", "/XObject << /J 5 0 R /P 6 0 R >>", [jpeg, plain]))?
+        let page = p.page(0)?
+        let .Some(res) = page.res else { assert false; return }
+        let .Some(xs) = p.get(res, "XObject")? else { assert false; return }
+        let .Some(j) = p.get(xs, "J")? else { assert false; return }
+        let .Some(q) = p.get(xs, "P")? else { assert false; return }
+        let want: Vec<u64> = [1, 2, 2, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 16, 17]
+        for s in 1..18u64 {
+            assert reduction(mut p, j, s)? == want[s - 1]
+            assert reduction(mut p, q, s)? == s
+        }
+        assert reduction(mut p, j, 64)? == 64
+    }
+}
+
+test "a picture decoded with less detail serves a size just below it" {
+    provide { std.sys.Host } {
+        let p = Pdf.open(page_pdf_with("200", "200", "q 120 0 0 120 40 40 cm /P Do Q", "/XObject << /P 5 0 R >>", [wide_ramp()]))?
+        let cache = Cache.new()
+        // Halved for 84 pixels; 60 pixels would have it in thirds, and take the halves instead.
+        let _ = render_page(mut p, mut cache, 0, 0.7)?
+        assert cache.sources.len() == 1 && cache.sources.contains(source_key(5, 2))
+        let warm = render_page(mut p, mut cache, 0, 0.5)?
+        assert cache.sources.len() == 1 && cache.sources.contains(source_key(5, 2)) && cache.source_px == 96 * 96
+        let .Some(kept) = cache.images.lookup(5) else { assert false; return }
+        assert kept.sized && kept.img.w == 60 && kept.img.h == 60
+        let cold = Cache.new()
+        let fresh = render_page(mut p, mut cold, 0, 0.5)?
+        let (worst, count) = apart(warm, fresh)
+        assert worst <= 4 && count > 0
+        // More detail than is kept is decoded.
+        let _ = render_page(mut p, mut cache, 0, 1.0)?
+        assert cache.sources.len() == 2 && cache.sources.contains(source_key(5, 1))
+    }
+}
+
+test "a one-bit picture's decoded stream is kept and serves every size" {
+    provide { std.sys.Host } {
+        // 512 by 512: stripes four samples wide in the upper half, a checkerboard of 64 in the lower.
+        let hex = ""
+        for j in 0..512u64 {
+            for i in 0..64u64 {
+                let v: u64 = if j < 256 { 0xF0 } else if (i / 8 + j / 64) % 2 == 0 { 0xFF } else { 0 }
+                hex.push(std.text.fmt_hex_u64_upper(v, 2))
+            }
+        }
+        let bits = hex_image(512, 512, "/ColorSpace /DeviceGray /BitsPerComponent 1", hex)
+        let p = Pdf.open(page_pdf_with("300", "300", "q 250 0 0 250 20 20 cm /B Do Q", "/XObject << /B 5 0 R >>", [bits]))?
+        let cache = Cache.new()
+        let _ = render_page(mut p, mut cache, 0, 1.0)?
+        assert cache.sources.len() == 2 && cache.sources.contains(source_key(5, 0)) && cache.sources.contains(source_key(5, 2))
+        assert cache.source_px == 512 * 512 / 8 / 4 + 256 * 256
+        for zoom in [1.5f64, 0.6, 0.3, 2.5] {
+            let warm = render_page(mut p, mut cache, 0, zoom)?
+            let cold = Cache.new()
+            let fresh = render_page(mut p, mut cold, 0, zoom)?
+            assert apart(warm, fresh) == (0, 0)
+            assert cache.sources.contains(source_key(5, 0))
+        }
+        // The stream that is kept is the one read: with every bit set the picture comes out white.
+        let other = Cache.new()
+        let dark = render_page(mut p, mut other, 0, 1.0)?
+        assert dark.row(200)[40] != 0xFFFFFFFFu32
+        other.lend(source_key(5, 0), Source { pix: Pix { w: 0, h: 0, px: [] }, bits: Vec.filled(512 * 64, 255u8) })
+        let white = render_page(mut p, mut other, 0, 1.5)?
+        for j in 0..450u64 {
+            for v in white.row(j) { assert v == 0xFFFFFFFFu32 }
+        }
+    }
+}
+
+priv fn flat(side: i32) -> Source { Source { pix: Pix { w: side, h: side, px: Vec.filled((side * side).to_u64(), 0xFF00_0000u32) }, bits: [] } }
+
+test "decoded pictures are let go oldest first, and small ones are not kept" {
+    let c = Cache.new()
+    c.lend(source_key(1, 1), flat(63))
+    assert c.sources.len() == 0 && c.source_px == 0
+    for num in 1..4u32 { c.lend(source_key(num, 1), flat(100)) }
+    assert c.sources.len() == 3 && c.source_px == 30_000
+    // Taken out and kept again, the first is the newest.
+    let .Some(first) = c.borrow(source_key(1, 1), 0) else { assert false; return }
+    assert c.sources.len() == 2 && c.source_px == 20_000
+    c.lend(source_key(1, 1), move first)
+    c.source_px = SOURCE_PIXELS - 5_000
+    c.lend(source_key(4, 2), flat(100))
+    assert c.sources.len() == 3 && !c.sources.contains(source_key(2, 1)) && c.sources.contains(source_key(1, 1)) && c.sources.contains(source_key(3, 1))
+    assert c.source_px == SOURCE_PIXELS - 5_000
+    c.source_px = 30_000
+    // A stencil's picture serves its own colour only; a stream serves any.
+    c.lend(source_key(7, 1), Source { pix: Pix { w: 100, h: 100, px: Vec.filled(10_000, 0u32) }, bits: [], fill: 0xFF00_00FF })
+    assert c.borrow(source_key(7, 1), 0xFFFF_0000) is .None && c.finer(7, 2, 0xFFFF_0000) == 0 && c.finer(7, 2, 0xFF00_00FF) == 1
+    assert c.finer(4, 2, 0) == 0 && c.finer(4, 5, 0) == 2 && c.finer(9, 64, 0) == 0
+    // The list of ages does not grow with every use.
+    for _ in 0..2_000u64 {
+        let .Some(s) = c.borrow(source_key(3, 1), 0) else { assert false; return }
+        c.lend(source_key(3, 1), move s)
+    }
+    assert c.source_order.len() <= c.sources.len() * 2 + 257
+}
