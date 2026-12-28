@@ -108,9 +108,74 @@ fn at_or(d: [u8], i: u64) -> u32 {
     if i < d.len() { d[i].to_u32() } else { 0 }
 }
 
-fn cmyk_word(c: u32, m: u32, y: u32, k: u32) -> u32 {
-    (255 - std.num.min(255u32, c + k)) | (255 - std.num.min(255u32, m + k)) << 8 | (255 - std.num.min(255u32, y + k)) << 16 | 0xff00_0000
+/// What the sixteen full mixtures of inks look like on a screen: the index has 8 for cyan, 4 for magenta, 2 for yellow
+/// and 1 for black. Each is red, green and blue in lanes of 21 bits, a quarter above the value and 2040 to the whole,
+/// so that a colour a screen cannot show still fits. Inks do not add up the way `1 - c - k` has it; these were fitted
+/// to what mupdf makes of them with its CMYK profile, paper and black exactly, and what lies between is mixed from them.
+const INKS: [u64; 16] = [
+    0x0027D8013EC009F6, 0x000BF8005EE00315, 0x000C540139800AD9, 0x000734005FC002F0,
+    0x001A54005CC009A4, 0x0009300037600344, 0x000D0C0069000974, 0x0005740033E0032F,
+    0x0025F400F260004F, 0x000D24005660014F, 0x00130C00E62001A9, 0x0007740056A0012A,
+    0x001A700074E003AE, 0x000970002B4001BB, 0x000F4C007A8003E9, 0x0006700032E001A8,
+]
+const INK_LANES: u64 = 0x003F_FC01_FFE0_0FFF
+const INK_HALF: u64 = 0x0002_0000_1000_0080
+
+@inline
+@overflow(wrap)
+fn ink_mix(a: u64, b: u64, t: u64) -> u64 { ((a * (256 - t) + b * t + INK_HALF) >> 8) & INK_LANES }
+
+@inline
+@overflow(wrap)
+fn ink_byte(u: u64) -> u32 { if u < 506 { 0 } else { std.num.min(255u64, (u - 506) >> 3).to_u32() } }
+
+/// Inks of 0 to 255 as a colour without alpha, red in the low byte. Nothing here can overflow: a lane is under 2^12 and
+/// a weight at most 256.
+@overflow(wrap)
+pub fn ink_word(c: u32, m: u32, y: u32, k: u32) -> u32 {
+    let tk = (k + (k >> 7)).to_u64()
+    let ty = (y + (y >> 7)).to_u64()
+    let tm = (m + (m >> 7)).to_u64()
+    let tc = (c + (c >> 7)).to_u64()
+    let a = ink_mix(ink_mix(INKS[0], INKS[1], tk), ink_mix(INKS[2], INKS[3], tk), ty)
+    let b = ink_mix(ink_mix(INKS[4], INKS[5], tk), ink_mix(INKS[6], INKS[7], tk), ty)
+    let d = ink_mix(ink_mix(INKS[8], INKS[9], tk), ink_mix(INKS[10], INKS[11], tk), ty)
+    let e = ink_mix(ink_mix(INKS[12], INKS[13], tk), ink_mix(INKS[14], INKS[15], tk), ty)
+    let v = ink_mix(ink_mix(a, b, tm), ink_mix(d, e, tm), tc)
+    ink_byte(v & 0xFFF) | ink_byte((v >> 21) & 0xFFF) << 8 | ink_byte((v >> 42) & 0xFFF) << 16
 }
+
+/// For each amount of black, the eight mixtures of the other inks at that black: what `ink_word` works out first,
+/// made once for a picture.
+fn ink_table() -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(2048, 0)
+    for k in 0..256u64 {
+        let tk = k + (k >> 7)
+        for j in 0..8u64 { out[k * 8 + j] = ink_mix(INKS[j * 2], INKS[j * 2 + 1], tk) }
+    }
+    out
+}
+
+/// `ink_word` with the table of `ink_table`.
+@inline
+@overflow(wrap)
+fn ink_from(t: [u64], c: u32, m: u32, y: u32, k: u32) -> u32 {
+    let s = t[(k.to_u64() * 8)..(k.to_u64() * 8 + 8)]
+    let ty = (y + (y >> 7)).to_u64()
+    let tm = (m + (m >> 7)).to_u64()
+    let tc = (c + (c >> 7)).to_u64()
+    let v = ink_mix(ink_mix(ink_mix(s[0], s[1], ty), ink_mix(s[2], s[3], ty), tm), ink_mix(ink_mix(s[4], s[5], ty), ink_mix(s[6], s[7], ty), tm), tc)
+    ink_byte(v & 0xFFF) | ink_byte((v >> 21) & 0xFFF) << 8 | ink_byte((v >> 42) & 0xFFF) << 16
+}
+
+fn ink_part(v: f64) -> u32 { (std.num.clamp(v, 0.0f64, 1.0f64) * 255.0 + 0.5).to_u32() }
+
+/// Inks of 0 to 1 as a colour: the same as `ink_word` makes of them as bytes, so a fill beside a picture matches it.
+pub fn ink_color(c: f64, m: f64, y: f64, k: f64) -> gfx.Color {
+    let w = ink_word(ink_part(c), ink_part(m), ink_part(y), ink_part(k))
+    gfx.Color { r: (w & 255).to_f32() / 255.0, g: ((w >> 8) & 255).to_f32() / 255.0, b: ((w >> 16) & 255).to_f32() / 255.0 }
+}
+
 
 /// One pixel's colour, packed as blue, green, red from the top byte down to red in the low one.
 fn rgb_of(cs: Cs, comp: [u32], invert: bool) -> u32 {
@@ -119,18 +184,12 @@ fn rgb_of(cs: Cs, comp: [u32], invert: bool) -> u32 {
         return g | g << 8 | g << 16
     }
     if cs.kind == 1 { return comp[0] | comp[1] << 8 | comp[2] << 16 }
-    if cs.kind == 2 {
-        let k = comp[3]
-        return (255 - std.num.min(255u32, comp[0] + k)) | (255 - std.num.min(255u32, comp[1] + k)) << 8 | (255 - std.num.min(255u32, comp[2] + k)) << 16
-    }
+    if cs.kind == 2 { return ink_word(comp[0], comp[1], comp[2], comp[3]) }
     if cs.kind == 3 {
         let i = comp[0].to_u64()
         let l = cs.lookup.view_of()
         if cs.base == 1 { return at_or(l, i * 3) | at_or(l, i * 3 + 1) << 8 | at_or(l, i * 3 + 2) << 16 }
-        if cs.base == 2 {
-            let k = at_or(l, i * 4 + 3)
-            return (255 - std.num.min(255u32, at_or(l, i * 4) + k)) | (255 - std.num.min(255u32, at_or(l, i * 4 + 1) + k)) << 8 | (255 - std.num.min(255u32, at_or(l, i * 4 + 2) + k)) << 16
-        }
+        if cs.base == 2 { return ink_word(at_or(l, i * 4), at_or(l, i * 4 + 1), at_or(l, i * 4 + 2), at_or(l, i * 4 + 3)) }
         let g = at_or(l, i)
         return g | g << 8 | g << 16
     }
@@ -148,16 +207,23 @@ fn palette(cs: Cs, invert: bool) -> Vec<u32> {
 }
 
 /// One row of `count` pixels of 8-bit components as opaque words.
-fn row_words(cs: Cs, pal: [u32], invert: bool, d: [u8], count: u64, mut out: [u32]) {
+fn row_words(cs: Cs, pal: [u32], inks: [u64], invert: bool, d: [u8], count: u64, mut out: [u32]) {
     let n = cs.n
     if cs.kind == 0 || cs.kind == 3 || cs.kind == 5 {
         for x in 0..count { out[x] = pal[d[x * n].to_u64()] }
     } else if cs.kind == 1 {
         for x in 0..count { out[x] = d[x * 3].to_u32() | d[x * 3 + 1].to_u32() << 8 | d[x * 3 + 2].to_u32() << 16 | 0xff00_0000 }
     } else if cs.kind == 2 {
+        // Flat stretches are common, and mixing inks is not cheap.
+        let last: u32 = 0
+        let made: u32 = 0xffff_ffff
         for x in 0..count {
-            let k = d[x * 4 + 3].to_u32()
-            out[x] = (255 - std.num.min(255u32, d[x * 4].to_u32() + k)) | (255 - std.num.min(255u32, d[x * 4 + 1].to_u32() + k)) << 8 | (255 - std.num.min(255u32, d[x * 4 + 2].to_u32() + k)) << 16 | 0xff00_0000
+            let v = d[x * 4].to_u32() | d[x * 4 + 1].to_u32() << 8 | d[x * 4 + 2].to_u32() << 16 | d[x * 4 + 3].to_u32() << 24
+            if v != last {
+                last = v
+                made = ink_from(inks, v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24) | 0xff00_0000
+            }
+            out[x] = made
         }
     } else {
         for x in 0..count {
@@ -237,6 +303,7 @@ pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8], f: 
     let pal: Vec<u32> = if bpc == 8 && n > 0 && cs.kind != 1 && cs.kind != 2 { palette(cs, invert) }
         else if small { small_palette(cs, bpc, invert) }
         else { [] }
+    let inks: Vec<u64> = if bpc == 8 && cs.kind == 2 { ink_table() } else { [] }
     let two = bpc == 1 && n == 1
     let c0: u32 = if two { rgb_of(cs, [0u32], invert) | 0xff00_0000 } else { 0 }
     let c1: u32 = if two { rgb_of(cs, [if cs.kind == 3 { 1u32 } else { 255u32 }], invert) | 0xff00_0000 } else { 0 }
@@ -251,13 +318,13 @@ pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8], f: 
             let whole = base + row <= d.len()
             if f == 1 {
                 let to = out.slice_mut(oy * ow, (oy + 1) * ow)
-                if whole && bpc == 8 && n > 0 { row_words(cs, pal, invert, d[base..(base + row)], used, mut to) }
+                if whole && bpc == 8 && n > 0 { row_words(cs, pal, inks, invert, d[base..(base + row)], used, mut to) }
                 else if whole && two { row_words_bits(c0, c1, d[base..(base + row)], used, mut to) }
                 else if whole && small { row_words_small(pal, bpc, d[base..(base + row)], used, mut to) }
                 else { row_words_any(cs, bpc, invert, d, base, used, mut comp, mut to) }
                 continue
             }
-            if whole && bpc == 8 && n > 0 { row_words(cs, pal, invert, d[base..(base + row)], used, mut line[..]) }
+            if whole && bpc == 8 && n > 0 { row_words(cs, pal, inks, invert, d[base..(base + row)], used, mut line[..]) }
             else if whole && small { row_words_small(pal, bpc, d[base..(base + row)], used, mut line[..]) }
             else { row_words_any(cs, bpc, invert, d, base, used, mut comp, mut line[..]) }
             let at: u64 = 0
@@ -767,13 +834,14 @@ fn cmyk_picture(d: [u8], invert: bool, shrink: u64) -> Option<Pix> {
     let .Some(kk) = decode_jpeg(b, shrink) else { return .None }
     if cmy.px.len() != kk.px.len() { return .None }
     let out: Vec<u32> = Vec.filled(cmy.px.len(), 0)
+    let inks = ink_table()
     for i in 0..cmy.px.len() {
         let v = cmy.px[i]
         let k = std.num.min(255u32, (kk.px[i] & 255) * 2)
         let c = std.num.min(255u32, (v & 255) * 2)
         let m = std.num.min(255u32, ((v >> 8) & 255) * 2)
         let y = std.num.min(255u32, ((v >> 16) & 255) * 2)
-        out[i] = if invert { cmyk_word(255 - c, 255 - m, 255 - y, 255 - k) } else { cmyk_word(c, m, y, k) }
+        out[i] = 0xff00_0000 | (if invert { ink_from(inks, 255 - c, 255 - m, 255 - y, 255 - k) } else { ink_from(inks, c, m, y, k) })
     }
     .Some(Pix { w: cmy.w, h: cmy.h, px: out })
 }

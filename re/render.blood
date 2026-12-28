@@ -215,6 +215,17 @@ fn landing(m: gfx.Matrix) -> Option<(gfx.IRect, bool)> {
     .Some((gfx.IRect { l: l.to_i32(), t: t.to_i32(), r: (l + w).to_i32(), b: (t + h).to_i32() }, flip))
 }
 
+/// A soft mask from a graphics state. What is drawn while it holds goes to a layer of its own; when the canvas is
+/// back at `count` saves the mask is drawn over that layer and the layer onto the page.
+struct Veil {
+    g: pdf.ObjId
+    res: Option<pdf.ObjId>
+    m: gfx.Matrix
+    luma: bool
+    back: gfx.Color
+    count: i32
+}
+
 pub struct Interp {
     canvas: ras.Canvas
     cache: Cache
@@ -247,6 +258,7 @@ pub struct Interp {
     xlists: u64
     /// Pictures brought to a size in this draw: one that then lands at another size is kept as it is instead.
     sized: Map<u32, u8>
+    veils: Vec<Veil>
 }
 
 const ID6: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -277,20 +289,12 @@ fn gray(v: f64) -> gfx.Color {
     gfx.Color { r: x, g: x, b: x }
 }
 
-fn cmyk(c: f64, m: f64, y: f64, k: f64) -> gfx.Color {
-    gfx.Color {
-        r: (1.0 - std.num.min(1.0f64, c + k)).to_f32(),
-        g: (1.0 - std.num.min(1.0f64, m + k)).to_f32(),
-        b: (1.0 - std.num.min(1.0f64, y + k)).to_f32(),
-    }
-}
-
 fn color_of(args: [Val], old: gfx.Color) -> gfx.Color {
     let n = args.len()
     if n > 0 && !(args[n - 1] is .Num(_)) { return old }
     let c = if n == 1 { gray(arg(args, 0)) }
         else if n == 3 { gfx.Color { r: argf(args, 0), g: argf(args, 1), b: argf(args, 2) } }
-        else if n == 4 { cmyk(arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3)) }
+        else if n == 4 { ink_color(arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3)) }
         else { old }
     gfx.Color { a: old.a, ..c }
 }
@@ -299,7 +303,7 @@ fn vat(v: [f64], i: u64) -> f64 { if i < v.len() { v[i] } else { 0.0 } }
 
 fn plain(kind: u8, v: [f64], old: gfx.Color) -> gfx.Color {
     let c = if kind == 1 { gfx.Color { r: vat(v, 0).to_f32(), g: vat(v, 1).to_f32(), b: vat(v, 2).to_f32() } }
-        else if kind == 2 { cmyk(vat(v, 0), vat(v, 1), vat(v, 2), vat(v, 3)) }
+        else if kind == 2 { ink_color(vat(v, 0), vat(v, 1), vat(v, 2), vat(v, 3)) }
         else if kind == 5 { gray(vat(v, 0) / 100.0) }
         else { gray(vat(v, 0)) }
     gfx.Color { a: old.a, ..c }
@@ -375,6 +379,7 @@ pub fn Interp.new(w: i32, h: i32) -> Interp {
         xnames: Map.new(),
         xlists: 0,
         sized: Map.new(),
+        veils: [],
     }
 }
 
@@ -524,6 +529,13 @@ fn Interp.glyph_path(mut it: Interp, fi: u64, gid: u32) -> Option<u64> {
     .Some(i)
 }
 
+/// How much larger a length in a glyph's units is on the page: a line width is given in the page's units, and the
+/// glyph is drawn through the text matrix, the font size and the font's units.
+fn text_growth(tm: [f64; 6], fs: f64, th: f64, units: f32) -> f32 {
+    if units <= 0.0 { return 0.0 }
+    std.f64.sqrt(std.f64.abs((tm[0] * tm[3] - tm[1] * tm[2]) * fs * fs * th)).to_f32() / units
+}
+
 fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails { pdf.Error } {
     if it.gs.font < 0 { return }
     let fi = it.gs.font.to_u64()
@@ -600,9 +612,9 @@ fn Interp.show(mut it: Interp, mut p: Pdf, s: [u8]) needs { std.sys.Fs } fails {
                     it.canvas.concat(gfx.Matrix.scale(1.0 / units, 1.0 / units))
                     let tr = it.gs.tr & 3
                     if tr == 0 || tr == 2 { it.canvas.draw_path(it.cache.glyph_paths[gi], it.fill_paint(), it.cache.store) }
-                    if (tr == 1 || tr == 2) && fs != 0.0 {
-                        let w = it.gs.lw * units / std.f64.abs(fs).to_f32()
-                        it.canvas.draw_path(it.cache.glyph_paths[gi], it.stroke_paint(it.gs.stroke, w), it.cache.store)
+                    let grow = text_growth(it.tm, fs, it.gs.th, units)
+                    if (tr == 1 || tr == 2) && grow > 0.0 {
+                        it.canvas.draw_path(it.cache.glyph_paths[gi], it.stroke_paint(it.gs.stroke, it.gs.lw / grow), it.cache.store)
                     }
                     it.canvas.restore(it.cache.store)
                 },
@@ -789,6 +801,65 @@ fn Interp.form(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId)
     it.gs = saved
 }
 
+/// Begins soft mask `v`, the `SMask` of a graphics state.
+fn Interp.veil(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, v: pdf.ObjId) fails { pdf.Error } {
+    let .Some(g) = p.get(v, "G")? else { return }
+    if !(p.kind(g) is .Stream { .. }) { return }
+    let luma = !p.name_of(v, "S")?.contains("Alpha")
+    let back = gfx.BLACK
+    if luma {
+        if p.get(v, "BC")? is .Some(bc) {
+            let c = p.nums(bc)?
+            back = plain(if c.len() == 4 { 2 } else if c.len() == 3 { 1 } else { 0 }, c, gfx.BLACK)
+        }
+    }
+    // Outside the group the mask is the backdrop's lightness, or nothing: when that hides everything the layer
+    // need be no larger than the group.
+    let bounds: Option<gfx.Rect> = .None
+    if !luma || back.r + back.g + back.b < 0.004 {
+        if p.get(g, "BBox")? is .Some(b) {
+            let v4 = p.nums(b)?
+            let m: [f64; 6] = ID6
+            if p.get(g, "Matrix")? is .Some(mv) {
+                let v6 = p.nums(mv)?
+                if v6.len() == 6 { m = [v6[0], v6[1], v6[2], v6[3], v6[4], v6[5]] }
+            }
+            if v4.len() == 4 {
+                let r0 = gfx.Rect { l: std.num.min(v4[0], v4[2]).to_f32(), t: std.num.min(v4[1], v4[3]).to_f32(), r: std.num.max(v4[0], v4[2]).to_f32(), b: std.num.max(v4[1], v4[3]).to_f32() }
+                bounds = .Some(css6(m).map_rect(r0))
+            }
+        }
+    }
+    it.canvas.save_layer(bounds, gfx.Paint.fill(gfx.BLACK), gfx.NO_FILTER, it.cache.store)
+    it.veils.push(Veil { g, res, m: it.canvas.matrix(), luma, back, count: it.canvas.save_count() })
+}
+
+/// Ends the newest soft mask: its group is drawn in the space the mask was set in, and what was drawn under the mask
+/// keeps as much as the group is light there, or opaque for a mask of the other kind.
+fn Interp.unveil(mut it: Interp, mut p: Pdf) needs { std.sys.Fs } {
+    let v = it.veils.pop() catch { std.NotFound { .. } => return }
+    let paint = gfx.Paint { blend: gfx.DST_IN, color_filter: if v.luma { gfx.ColorFilter.luma() } else { gfx.NO_COLOR_FILTER }, ..gfx.Paint.fill(gfx.BLACK) }
+    it.canvas.save_layer(.None, paint, gfx.NO_FILTER, it.cache.store)
+    let saved = it.gs
+    let tm = it.tm
+    let tlm = it.tlm
+    it.gs = GState {}
+    it.canvas.set_matrix(v.m)
+    if v.luma && v.back.r + v.back.g + v.back.b >= 0.004 { it.canvas.draw_paint(gfx.Paint.fill(v.back), it.cache.store) }
+    let done = try it.form(mut p, v.res, v.g)
+    if done is .Err(_) { it.stats.errors += 1 }
+    it.gs = saved
+    it.tm = tm
+    it.tlm = tlm
+    it.canvas.restore(it.cache.store)
+    it.canvas.restore(it.cache.store)
+}
+
+/// Ends the soft masks that began at this depth of saves.
+fn Interp.unveil_here(mut it: Interp, mut p: Pdf) needs { std.sys.Fs } {
+    while it.veils.len() > 0 && it.veils[it.veils.len() - 1].count == it.canvas.save_count() { it.unveil(mut p) }
+}
+
 fn Interp.shading(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) fails { pdf.Error } {
     let .Some(r) = res else { return }
     let .Some(all) = p.get(r, "Shading")? else { return }
@@ -941,10 +1012,16 @@ fn Interp.inline_image(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, args:
     it.cache.store.free_image(img)
 }
 
-fn Interp.ext_gstate(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) fails { pdf.Error } {
+fn Interp.ext_gstate(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, name: str) needs { std.sys.Fs } fails { pdf.Error } {
     let .Some(r) = res else { return }
     let .Some(gs) = p.get(r, "ExtGState")? else { return }
     let .Some(g) = p.get(gs, name)? else { return }
+    if it.draw {
+        if p.get(g, "SMask")? is .Some(v) {
+            it.unveil_here(mut p)
+            if p.kind(v) is .Dict { .. } { it.veil(mut p, res, v)? }
+        }
+    }
     if p.get(g, "LW")? is .Some(v) { it.gs.lw = p.num(v).to_f32() }
     if p.get(g, "ca")? is .Some(v) { it.gs.fill = gfx.Color { a: p.num(v).to_f32(), ..it.gs.fill } }
     if p.get(g, "CA")? is .Some(v) { it.gs.stroke = gfx.Color { a: p.num(v).to_f32(), ..it.gs.stroke } }
@@ -1027,6 +1104,7 @@ fn Interp.exec(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, op: str, args
         it.stack.push(it.gs)
     } else if op == "Q" {
         if it.stack.len() > 0 {
+            it.unveil_here(mut p)
             it.gs = it.stack[it.stack.len() - 1]
             it.stack.truncate(it.stack.len() - 1)
             it.canvas.restore(it.cache.store)
@@ -1127,6 +1205,21 @@ fn Interp.exec(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, op: str, args
 pub fn Interp.run(mut it: Interp, mut p: Pdf, res: Option<pdf.ObjId>, d: [u8]) needs { std.sys.Fs } fails { pdf.Error } {
     let at: u64 = 0
     let args: Vec<Val> = []
+    let veiled = it.veils.len()
+    defer {
+        // A soft mask ends with the content that set it, and so do the saves that content left open above it.
+        while it.veils.len() > veiled {
+            let count = it.veils[it.veils.len() - 1].count
+            while it.canvas.save_count() > count {
+                it.canvas.restore(it.cache.store)
+                if it.stack.len() > 0 {
+                    it.gs = it.stack[it.stack.len() - 1]
+                    it.stack.truncate(it.stack.len() - 1)
+                }
+            }
+            it.unveil(mut p)
+        }
+    }
     loop {
         let v = next_val(d, mut at)
         if v is .End { break }

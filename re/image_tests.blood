@@ -69,8 +69,7 @@ test "samples of every kind become the same pixels as one at a time" {
         let g = d[i].to_u32()
         assert grey.px[i] == g * 0x01_0101 | 0xFF00_0000
         assert rgb.px[i] == d[i * 3].to_u32() | d[i * 3 + 1].to_u32() << 8 | d[i * 3 + 2].to_u32() << 16 | 0xFF00_0000
-        let k = d[i * 4 + 3].to_u32()
-        assert cmyk.px[i] == (255 - std.num.min(255u32, d[i * 4].to_u32() + k)) | (255 - std.num.min(255u32, d[i * 4 + 1].to_u32() + k)) << 8 | (255 - std.num.min(255u32, d[i * 4 + 2].to_u32() + k)) << 16 | 0xFF00_0000
+        assert cmyk.px[i] == ink_word(d[i * 4].to_u32(), d[i * 4 + 1].to_u32(), d[i * 4 + 2].to_u32(), d[i * 4 + 3].to_u32()) | 0xFF00_0000
         let t = d[i].to_u64() * 3
         assert pal.px[i] == table[t].to_u32() | table[t + 1].to_u32() << 8 | table[t + 2].to_u32() << 16 | 0xFF00_0000
     }
@@ -197,4 +196,41 @@ test "a picture brought to a size is weighed from the four pixels around each ce
         }
     }
     assert one.px[0] == 0xFFFF_FFFFu32 && one.px[13 * 40 + 20] == 0xFF00_0000u32
+}
+
+test "inks mix into the colours a press makes of them" {
+    // Paper and black are exact; black ink alone is not the black of a screen.
+    assert ink_word(0, 0, 0, 0) == 0xFF_FFFFu32
+    assert ink_word(0, 0, 0, 255) == 35u32 | 31 << 8 | 32 << 16
+    assert ink_word(255, 255, 255, 255) == 0
+    // Cyan has no red in it and is far from the blue-green `1 - c` would give; a deep blue is dark.
+    let cyan = ink_word(255, 0, 0, 0)
+    assert cyan & 255 == 0 && (cyan >> 8) & 255 > 165 && (cyan >> 8) & 255 < 190 && cyan >> 16 > 230
+    let blue = ink_word(255, 224, 0, 0)
+    assert blue & 255 < 60 && (blue >> 8) & 255 < 90 && blue >> 16 > 140 && blue >> 16 < 175
+    // More of an ink never makes a lighter colour, and a little ink is a little colour.
+    for ink in 0..4u64 {
+        let before: u32 = 255 * 3
+        for v in 0..256u32 {
+            let w = ink_word(if ink == 0 { v } else { 0 }, if ink == 1 { v } else { 0 }, if ink == 2 { v } else { 0 }, if ink == 3 { v } else { 0 })
+            let sum = (w & 255) + ((w >> 8) & 255) + (w >> 16)
+            assert sum <= before && sum + 6 >= before
+            before = sum
+        }
+    }
+    // The table made for a picture gives what the inks give one at a time.
+    let t = ink_table()
+    for i in 0..4096u32 {
+        let c = (i * 37) & 255
+        let m = (i * 101 + (i >> 4)) & 255
+        let y = (i * 7 + (i >> 8) * 51) & 255
+        let k = if i % 3 == 0 { 0u32 } else { (i * 13) & 255 }
+        assert ink_from(t, c, m, y, k) == ink_word(c, m, y, k)
+    }
+    assert ink_from(t, 255, 255, 255, 255) == 0 && ink_from(t, 0, 0, 0, 0) == 0xFF_FFFFu32
+    // A fill has the colour a picture of the same inks has.
+    let c = ink_color(1.0, 0.88, 0.0, 0.0)
+    assert fill_word(c) == blue
+    let grey = ink_color(0.0, 0.0, 0.0, 2.0)
+    assert fill_word(grey) == ink_word(0, 0, 0, 255)
 }

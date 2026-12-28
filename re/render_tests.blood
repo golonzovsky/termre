@@ -462,3 +462,100 @@ test "decoded pictures are let go oldest first, and small ones are not kept" {
     }
     assert c.source_order.len() <= c.sources.len() * 2 + 257
 }
+
+/// A page of 100 points whose font has one glyph, a square ten units wide, drawn 40 points wide at (30, 30).
+priv fn square_text(how: str) -> Vec<u8> {
+    let program = std.text.from_utf8_lossy(t1_make("", 4, true, [("A", t1_square(5))]))
+    let content = "BT $how /F 1 Tf 4000 0 0 4000 10 30 Tm (A) Tj ET"
+    page_pdf_with("100", "100", content, "/Font << /F 5 0 R >>", [
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Sq /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 65 /Widths [100] /FontDescriptor 6 0 R >>",
+        "<< /Type /FontDescriptor /FontName /Sq /Flags 32 /FontFile 7 0 R >>",
+        "<< /Length ${program.len()} >>\nstream\n$program\nendstream",
+    ])
+}
+
+test "the outline of a letter is as wide as the line width says, whatever the size of the text" {
+    provide { std.sys.Host } {
+        let cache = Cache.new()
+        let filled = Pdf.open(square_text("0 Tr"))?
+        let full = render_page(mut filled, mut cache, 0, 1.0)?
+        assert full.row(50)[50] == 0xFF000000u32 && full.row(50)[25] == 0xFFFFFFFFu32 && full.row(50)[75] == 0xFFFFFFFFu32
+        let outlined = Pdf.open(square_text("1 Tr 2 w"))?
+        let ring = render_page(mut outlined, mut Cache.new(), 0, 1.0)?
+        // Two points of line on each edge of the square, nothing inside it and nothing farther out.
+        for at in [(29u64, 50u64), (30, 50), (69, 50), (70, 50), (50, 29), (50, 30), (50, 69), (50, 70)] { assert ring.row(at.1)[at.0] == 0xFF000000u32 }
+        for at in [(50u64, 50u64), (33, 50), (66, 50), (50, 33), (50, 66), (26, 50), (73, 50), (50, 26), (50, 73), (5, 5), (95, 95)] { assert ring.row(at.1)[at.0] == 0xFFFFFFFFu32 }
+        let both = Pdf.open(square_text("2 Tr 2 w 1 0 0 rg"))?
+        let two = render_page(mut both, mut Cache.new(), 0, 1.0)?
+        assert two.row(50)[50] == 0xFF0000FFu32 && two.row(50)[30] == 0xFF000000u32 && two.row(50)[26] == 0xFFFFFFFFu32
+    }
+}
+
+/// A page of 40 points that fills itself with black under soft mask `mask`, whose group draws `group`, then does `after`.
+priv fn veiled(mask: str, group: str, content: str) -> Vec<u8> { veiled_in("0 0 40 40", mask, group, content) }
+
+/// The same with the group's box given.
+priv fn veiled_in(box: str, mask: str, group: str, content: str) -> Vec<u8> {
+    page_pdf_with("40", "40", content, "/ExtGState << /M 5 0 R /N 6 0 R >>", [
+        "<< /Type /ExtGState /SMask << /Type /Mask $mask /G 7 0 R >> >>",
+        "<< /Type /ExtGState /SMask /None >>",
+        "<< /Type /XObject /Subtype /Form /BBox [$box] /Group << /S /Transparency /CS /DeviceGray >> /Length ${group.len()} >>\nstream\n$group\nendstream",
+    ])
+}
+
+test "a soft mask lets through as much as its group is light, until the state that set it ends" {
+    provide { std.sys.Host } {
+        let red = "1 0 0 rg 0 0 40 5 re f"
+        let black = "0 g 0 0 40 40 re f"
+        // The group is white on the left and nothing, which counts as black, on the right.
+        // The mask lies where the page's space was when it was set, not where it is when the mask ends.
+        let shrunk = "q /M gs 0.5 0 0 0.5 0 0 cm 0 g 0 0 80 80 re f Q $red"
+        for content in ["q /M gs $black Q $red", "/M gs $black /N gs $red", "q /M gs q $black Q q 0 0 1 rg 0 0 40 40 re f Q $black Q $red", shrunk] {
+            let p = Pdf.open(veiled("/S /Luminosity", "1 g 0 0 20 40 re f", content))?
+            let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+            assert shot.stats.errors == 0
+            for j in 0..40u64 {
+                for i in 0..40u64 {
+                    let want = if j >= 35 { 0xFF0000FFu32 } else if i < 20 { 0xFF000000u32 } else { 0xFFFFFFFFu32 }
+                    assert shot.row(j)[i] == want
+                }
+            }
+        }
+        // A mask nothing ends is over with the page; half light is half of the ink.
+        let p = Pdf.open(veiled("/S /Luminosity", "0.5 g 0 0 20 40 re f", "/M gs $black"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        let half = shot.row(20)[10] & 255
+        assert half >= 126 && half <= 129 && shot.row(20)[10] == 0xFF000000u32 | half * 0x010101 && shot.row(20)[30] == 0xFFFFFFFFu32
+        // Around what the group draws, and around the group, the mask is the backdrop's lightness when one is given.
+        let p = Pdf.open(veiled("/S /Luminosity /BC [1]", "0 g 0 0 20 40 re f", "q /M gs $black Q"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[10] == 0xFFFFFFFFu32 && shot.row(20)[30] == 0xFF000000u32
+        let p = Pdf.open(veiled_in("0 0 20 40", "/S /Luminosity /BC [1]", "0 g 0 0 20 40 re f", "q /M gs $black Q"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[10] == 0xFFFFFFFFu32 && shot.row(20)[30] == 0xFF000000u32
+        // The other kind of mask goes by how opaque the group is, whatever its colour.
+        let p = Pdf.open(veiled("/S /Alpha", "0 g 0 0 20 40 re f", "q /M gs $black Q $red"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[10] == 0xFF000000u32 && shot.row(20)[30] == 0xFFFFFFFFu32 && shot.row(37)[30] == 0xFF0000FFu32
+        // A mask set where there is no room to end it properly, inside a form, ends with the form.
+        let inner = "/M gs 0 g 0 0 40 40 re f"
+        let form = "<< /Type /XObject /Subtype /Form /BBox [0 0 40 40] /Resources << /ExtGState << /M 5 0 R >> >> /Length ${inner.len()} >>\nstream\n$inner\nendstream"
+        let p = Pdf.open(page_pdf_with("40", "40", "/F Do $red", "/XObject << /F 8 0 R >>", [
+            "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 7 0 R >> >>",
+            "<< /Type /ExtGState /SMask /None >>",
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 40 40] /Group << /S /Transparency /CS /DeviceGray >> /Length 18 >>\nstream\n1 g 0 0 20 40 re f\nendstream",
+            form,
+        ]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[10] == 0xFF000000u32 && shot.row(20)[30] == 0xFFFFFFFFu32 && shot.row(37)[30] == 0xFF0000FFu32
+    }
+}
+
+test "a fill in inks has the colour of a picture in the same inks" {
+    provide { std.sys.Host } {
+        let pic = hex_image(1, 1, "/ColorSpace /DeviceCMYK /BitsPerComponent 8", "FFE00000")
+        let p = Pdf.open(page_pdf_with("20", "10", "1 0.88 0 0 k 0 0 10 10 re f q 10 0 0 10 10 0 cm /P Do Q", "/XObject << /P 5 0 R >>", [pic]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(5)[5] == shot.row(5)[15] && shot.row(5)[5] == 0xFF000000u32 | ink_word(255, 224, 0, 0)
+    }
+}
