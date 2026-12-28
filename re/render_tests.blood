@@ -5,11 +5,18 @@ priv fn page_pdf(w: str, h: str, content: str) -> Vec<u8> { page_pdf_with(w, h, 
 
 /// The same with the page's `resources`; `more` are objects 5 and up.
 priv fn page_pdf_with(w: str, h: str, content: str, resources: str, more: [str]) -> Vec<u8> {
-    let objs: Vec<str> = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Contents 4 0 R /Resources << $resources >> >>",
-        "<< /Length ${content.len()} >>\nstream\n$content\nendstream",
+    let rest: Vec<Vec<u8>> = []
+    for m in more { rest.push(std.bytes.of_str(m)) }
+    page_pdf_of(w, h, std.bytes.of_str(content), resources, rest)
+}
+
+/// The same from bytes, for content and objects that are not text.
+priv fn page_pdf_of(w: str, h: str, content: [u8], resources: str, more: [Vec<u8>]) -> Vec<u8> {
+    let objs: Vec<Vec<u8>> = [
+        std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>"),
+        std.bytes.of_str("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Contents 4 0 R /Resources << $resources >> >>"),
+        stream_of("", content),
     ]
     for m in more { objs.push(m.clone()) }
     let out = std.bytes.Bytes.new()
@@ -17,7 +24,9 @@ priv fn page_pdf_with(w: str, h: str, content: str, resources: str, more: [str])
     let at: Vec<u64> = []
     for i in 0..objs.len() {
         at.push(out.len())
-        out.push_str("${i + 1} 0 obj\n${objs[i]}\nendobj\n")
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_bytes(objs[i])
+        out.push_str("\nendobj\n")
     }
     let xref = out.len()
     out.push_str("xref\n0 ${objs.len() + 1}\n0000000000 65535 f \n")
@@ -27,6 +36,15 @@ priv fn page_pdf_with(w: str, h: str, content: str, resources: str, more: [str])
         out.push_str("$n 00000 n \n")
     }
     out.push_str("trailer\n<< /Size ${objs.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A stream object holding `data`, with `dict` beside its length.
+priv fn stream_of(dict: str, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< $dict /Length ${data.len()} >>\nstream\n")
+    out.push_bytes(data)
+    out.push_str("\nendstream")
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -557,5 +575,251 @@ test "a fill in inks has the colour of a picture in the same inks" {
         let p = Pdf.open(page_pdf_with("20", "10", "1 0.88 0 0 k 0 0 10 10 re f q 10 0 0 10 10 0 cm /P Do Q", "/XObject << /P 5 0 R >>", [pic]))?
         let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
         assert shot.row(5)[5] == shot.row(5)[15] && shot.row(5)[5] == 0xFF000000u32 | ink_word(255, 224, 0, 0)
+    }
+}
+
+/// A page of 40 points whose `content` paints form `/F`, which draws `inner` and has `dict` beside its box; `/H` is half
+/// opacity, `/O` full opacity and `/X` the multiplying blend mode.
+priv fn grouped(dict: str, inner: str, content: str) -> Vec<u8> {
+    page_pdf_with("40", "40", content, "/ExtGState << /H 5 0 R /O 6 0 R /X 7 0 R >> /XObject << /F 8 0 R >>", [
+        "<< /Type /ExtGState /ca 0.5 /CA 0.5 >>",
+        "<< /Type /ExtGState /ca 1 /CA 1 /BM /Normal >>",
+        "<< /Type /ExtGState /BM /Multiply >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 40 30] $dict /Resources << /ExtGState << /H 5 0 R /O 6 0 R /X 7 0 R >> >> /Length ${inner.len()} >>\nstream\n$inner\nendstream",
+    ])
+}
+
+test "a transparency group is painted as one picture, and a form that is not one piece by piece" {
+    provide { std.sys.Host } {
+        let group = "/Group << /S /Transparency >>"
+        let two = "0 g 0 0 30 30 re f 10 0 30 30 re f"
+        // Two squares that overlap, at half opacity: one grey when they are a group, darker where they overlap when not.
+        let p = Pdf.open(grouped(group, two, "/H gs /F Do"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        let v = shot.row(20)[5] & 255
+        assert v >= 126 && v <= 129 && shot.row(20)[5] == shot.row(20)[20] && shot.row(20)[35] == shot.row(20)[20] && shot.stats.gaps() == 0
+        assert shot.row(5)[20] == 0xFFFFFFFFu32
+        let p = Pdf.open(grouped("", two, "/H gs /F Do"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        let w = shot.row(20)[20] & 255
+        let u = shot.row(20)[5] & 255
+        assert u >= 126 && u <= 129 && w >= 62 && w <= 65
+        // The group begins at full opacity whatever it is painted with, and what it sets ends with it.
+        let p = Pdf.open(grouped(group, "/O gs $two", "/H gs /F Do 0 0 1 rg 0 30 40 10 re f"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[5] & 255 == v && shot.row(20)[20] & 255 == v
+        let above = shot.row(5)[20]
+        assert above & 255 >= 126 && above & 255 <= 129 && (above >> 16) & 255 == 255
+        // Painted with a blend mode, it is the finished group that blends: white over blue leaves the red page red.
+        let p = Pdf.open(grouped(group, "0 0 1 rg 0 0 40 30 re f 1 g 0 0 40 30 re f", "1 0 0 rg 0 0 40 40 re f /X gs /F Do"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[20] == 0xFF0000FFu32
+        let p = Pdf.open(grouped("", "0 0 1 rg 0 0 40 30 re f 1 g 0 0 40 30 re f", "1 0 0 rg 0 0 40 40 re f /X gs /F Do"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[20] == 0xFF000000u32
+        // What blends inside a group that stands alone does not blend with the page; in one that does not, it does.
+        let mixing = "/X gs 0 0 1 rg 0 0 40 30 re f"
+        let p = Pdf.open(grouped("/Group << /S /Transparency /I true >>", mixing, "1 0 0 rg 0 0 40 40 re f /F Do"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[20] == 0xFFFF0000u32 && shot.stats.gaps() == 0
+        let p = Pdf.open(grouped(group, mixing, "1 0 0 rg 0 0 40 40 re f /F Do"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(20)[20] == 0xFF000000u32 && shot.stats.gaps() == 0
+        // The one case a layer cannot give: blending with the page from inside a group painted at half opacity.
+        let p = Pdf.open(grouped(group, mixing, "1 0 0 rg 0 0 40 40 re f /H gs /F Do"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == GAP_GROUP && shot.stats.groups == 1
+    }
+}
+
+test "a form cannot restore what its page saved, nor leave its own saves behind" {
+    provide { std.sys.Host } {
+        let red = 0xFF0000FFu32
+        // More restores than saves: the page's colour and its space are still there after the form.
+        let p = Pdf.open(grouped("", "Q Q 0 g 0 0 5 5 re f", "q 1 0 0 rg 0.5 0 0 0.5 0 0 cm /F Do 0 0 40 40 re f Q 30 30 10 10 re f"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(35)[5] == red && shot.row(5)[35] == 0xFF000000u32 && shot.row(35)[35] == 0xFFFFFFFFu32
+        // A save left open: the form's clip to its box, its space and its colour end with it all the same.
+        let p = Pdf.open(grouped("", "q q 0 0 1 rg 0.5 0 0 0.5 0 0 cm", "1 0 0 rg /F Do 0 0 40 40 re f 0 g q 0 0 40 40 re f Q"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(5)[35] == 0xFF000000u32 && shot.row(35)[5] == 0xFF000000u32
+        // Nor can the page restore what the form saved.
+        let p = Pdf.open(grouped("", "q 0 0 1 rg q 0.5 0 0 0.5 0 0 cm", "1 0 0 rg /F Do Q 0 0 40 40 re f"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.row(5)[35] == red && shot.row(35)[5] == red
+    }
+}
+
+/// A page of `w` by `h` points whose content is `parts` one after the other.
+priv fn page_of_parts(w: str, h: str, parts: [[u8]]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for part in parts { body.push_bytes(part) }
+    page_pdf_of(w, h, body.view_of(), "", [])
+}
+
+/// `d` as a zlib stream of one block that is not compressed.
+priv fn stored(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x78u8, 0x01, 0x01, (d.len() & 255).to_u8(), (d.len() >> 8).to_u8(), (~d.len() & 255).to_u8(), ((~d.len() >> 8) & 255).to_u8()]
+    let a: u32 = 1
+    let b: u32 = 0
+    for x in d {
+        out.push(x)
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    for sh in [8u32, 0] { out.push(((b >> sh) & 255).to_u8()) }
+    for sh in [8u32, 0] { out.push(((a >> sh) & 255).to_u8()) }
+    out
+}
+
+test "a picture written inside the content is drawn: a stencil, packed samples with a predictor, a fax" {
+    provide { std.sys.Host } {
+        let blue = 0xFFFF0000u32
+        let white = 0xFFFFFFFFu32
+        // A stencil paints where its bits are 0, or where they are 1 when its range is turned round; `true` is a
+        // value like any other, wherever it stands.
+        for (keys, edges) in [("/W 8 /H 8 /IM true /BPC 1", true), ("/IM true /W 8 /H 8 /BPC 1", true), ("/W 8 /H 8 /BPC 1 /D [1 0] /IM true", false)] {
+            let p = Pdf.open(page_pdf("8", "8", "0 0 1 rg q 8 0 0 8 0 0 cm BI $keys ID ~~~~~~~~\nEI Q"))?
+            let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+            assert shot.stats.gaps() == 0 && shot.stats.drawn == 1
+            for i in 0..8u64 { assert shot.row(4)[i] == (if (i == 0 || i == 7) == edges { blue } else { white }) }
+        }
+        // Rows with a tag in front of each, the second given as steps from the pixel to its left; a line end before
+        // `EI` is not part of the data.
+        let rows: Vec<u8> = [0u8, 255, 0, 0, 0, 255, 0, 1, 0, 0, 255, 255, 255, 0]
+        let head = "q 2 0 0 2 0 0 cm BI /W 2 /H 2 /CS /RGB /BPC 8 /F /Fl /DP << /Predictor 15 /Colors 3 /Columns 2 >> ID "
+        let p = Pdf.open(page_of_parts("2", "2", [std.bytes.of_str(head), stored(rows), std.bytes.of_str("\nEI Q")]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == 0
+        assert shot.row(0)[0] == 0xFF0000FFu32 && shot.row(0)[1] == 0xFF00FF00u32 && shot.row(1)[0] == blue && shot.row(1)[1] == white
+        // A fax, with what it needs to be read given beside it.
+        let fax: Vec<u8> = [152u8, 103, 245, 117, 201, 168, 199, 140, 157, 64, 4, 0, 64]
+        let head = "q 20 0 0 6 0 0 cm BI /W 20 /H 6 /CS /G /BPC 1 /F /CCF /DP << /K -1 /Columns 20 /BlackIs1 true >> ID "
+        let p = Pdf.open(page_of_parts("20", "6", [std.bytes.of_str(head), fax, std.bytes.of_str("\nEI Q")]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        let want = samples_rgba(cs_simple(0), 20, 6, 1, false, t_picture(), 1)
+        assert shot.stats.gaps() == 0
+        let dark: u64 = 0
+        for j in 0..6u64 {
+            for i in 0..20u64 {
+                assert shot.row(j)[i] == want.px[j * 20 + i]
+                if want.px[j * 20 + i] != white { dark += 1 }
+            }
+        }
+        assert dark > 20 && dark < 100
+        // A way of packing that is not read leaves the picture out and says so.
+        let p = Pdf.open(page_pdf("8", "8", "q 8 0 0 8 0 0 cm BI /W 8 /H 8 /BPC 8 /CS /G /F /LZW ID abcdefgh\nEI Q"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == GAP_IMAGE
+    }
+}
+
+test "an ink has the colours its table gives, in fills, shadings and pictures" {
+    provide { std.sys.Host } {
+        // No ink is white paper and all of it a pure blue, by a table of two entries; the shading runs along x.
+        let space = "/ColorSpace << /S [/Separation /Spot /DeviceRGB 5 0 R] /T [/Separation /Spot /DeviceGray 5 0 R] >> /Shading << /A << /ShadingType 2 /ColorSpace [/Separation /Spot /DeviceRGB 5 0 R] /Coords [0 0 40 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> >> /XObject << /P 6 0 R /J 7 0 R /Q 8 0 R /K 9 0 R >>"
+        let table = "<< /FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [2] /BitsPerSample 8 /Filter /ASCIIHexDecode /Length 13 >>\nstream\nFFFFFF0000FF>\nendstream"
+        let grey = image.Image { w: 16, h: 8, pixels: [] }
+        for _ in 0..8u64 { for i in 0..16u32 { for v in [if i < 8 { 0u8 } else { 255u8 }, if i < 8 { 0u8 } else { 255u8 }, if i < 8 { 0u8 } else { 255u8 }, 255u8] { grey.pixels.push(v) } } }
+        let jpeg = image.jpeg_encode(grey, 95) catch { _ => [] }
+        assert jpeg.len() > 100
+        let content = "/S cs 1 scn 0 30 10 10 re f 0.5 scn 10 30 10 10 re f 0 scn 20 30 10 10 re f /T cs 1 scn 30 30 10 10 re f q 0 20 40 10 re W n /A sh Q q 20 0 0 10 0 10 cm /P Do Q q 16 0 0 8 0 0 cm /J Do Q q 20 0 0 10 20 10 cm /Q Do Q q 16 0 0 8 20 0 cm /K Do Q"
+        let ink = "/ColorSpace [/Separation /Spot /DeviceRGB 5 0 R] /BitsPerComponent 8"
+        let p = Pdf.open(page_pdf_of("40", "40", std.bytes.of_str(content), space, [
+            std.bytes.of_str(table),
+            std.bytes.of_str(hex_image(2, 1, ink, "00FF")),
+            stream_of("/Type /XObject /Subtype /Image /Width 16 /Height 8 $ink /Filter /DCTDecode", jpeg),
+            std.bytes.of_str(hex_image(2, 1, "$ink /Decode [1 0]", "00FF")),
+            stream_of("/Type /XObject /Subtype /Image /Width 16 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 /Decode [1 0] /Filter /DCTDecode", jpeg),
+        ]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == 0
+        let blue = 0xFFFF0000u32
+        let white = 0xFFFFFFFFu32
+        assert shot.row(5)[5] == blue && shot.row(5)[25] == white
+        // The same table read as grey, for a space that says so: its first number alone.
+        assert shot.row(5)[35] == 0xFF000000u32
+        let half = shot.row(5)[15]
+        assert half >> 16 == 0xFFFF && (half & 255) >= 126 && (half & 255) <= 129 && ((half >> 8) & 255) == (half & 255)
+        // The shading goes from paper to the full ink.
+        let left = shot.row(15)[2] & 255
+        let right = shot.row(15)[37] & 255
+        assert left > 230 && right < 25 && shot.row(15)[2] >> 16 == 0xFFFF && shot.row(15)[37] >> 16 == 0xFFFF
+        // Samples are amounts of ink: none is paper.
+        assert shot.row(25)[2] == white && shot.row(25)[17] == blue
+        // A JPEG of one ink: its dark half is no ink, which is paper.
+        let none = shot.row(36)[3]
+        let full = shot.row(36)[12]
+        assert (none & 255) > 245 && (full & 255) < 10 && full >> 16 == 0xFFFF
+        // Samples and a grey JPEG whose range is turned round.
+        assert shot.row(25)[22] == blue && shot.row(25)[37] == white
+        assert (shot.row(36)[23] & 255) > 245 && (shot.row(36)[32] & 255) < 10 && (shot.row(36)[32] >> 16) == 0xFF00
+    }
+}
+
+test "what a page asks for and does not get is counted, one kind beside another" {
+    provide { std.sys.Host } {
+        // A tile to fill with, which is left out.
+        let tile = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >> /Length 12 >>\nstream\n0 0 2 2 re f\nendstream"
+        let p = Pdf.open(page_pdf_with("20", "20", "/Pattern cs /T scn 0 0 20 20 re f", "/Pattern << /T 5 0 R >>", [tile]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == GAP_TILING && shot.stats.counts()[0] == 1
+        // Text that is to bound what follows, which is drawn without bounding it.
+        let p = Pdf.open(square_text("7 Tr"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == GAP_CLIP && shot.stats.counts()[7] == 1
+        let p = Pdf.open(square_text("0 Tr"))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == 0
+        // A font with nothing to draw its glyphs from, met twice: the second time it comes from the cache.
+        let content = "BT /F 10 Tf (A) Tj ET BT /F 10 Tf (A) Tj ET q 8 0 0 8 0 0 cm BI /W 8 /H 8 /BPC 8 /CS /G /F /LZW ID abcdefgh\nEI Q"
+        let p = Pdf.open(page_pdf_with("20", "20", content, "/Font << /F 5 0 R >>", ["<< /Type /Font /Subtype /Type0 /BaseFont /None /Encoding /Identity-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /None >>] >>"]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == GAP_FONT | GAP_IMAGE
+        assert shot.stats.counts()[3] == 2 && shot.stats.counts()[2] == 1
+    }
+}
+
+test "colours with a profile are shown as the profile says: fills, samples, a table, a JPEG, grey" {
+    provide { std.sys.Host } {
+        let wide = t_rgb_profile(true, t_curve([563]))
+        let soft = t_profile("GRAY", [("kTRC", t_curve([461]))])
+        let flat = image.Image { w: 16, h: 8, pixels: [] }
+        for _ in 0..128u64 { for v in [128u8, 64, 32, 255] { flat.pixels.push(v) } }
+        let jpeg = image.jpeg_encode(flat, 98) catch { _ => [] }
+        let mid = image.Image { w: 16, h: 8, pixels: Vec.filled(512, 128u8) }
+        let grey_jpeg = image.jpeg_encode(mid, 98) catch { _ => [] }
+        assert jpeg.len() > 100 && grey_jpeg.len() > 100
+        let space = "/ColorSpace << /W [/ICCBased 5 0 R] /S [/ICCBased 6 0 R] >> /XObject << /P 7 0 R /I 8 0 R /J 9 0 R /G 10 0 R /K 11 0 R /L 12 0 R >>"
+        let content = "/W cs 0.50196 0.25098 0.12549 sc 0 30 10 10 re f /S cs 0.50196 sc 10 30 10 10 re f q 10 0 0 10 0 20 cm /P Do Q q 10 0 0 10 10 20 cm /I Do Q q 10 0 0 10 20 20 cm /J Do Q q 10 0 0 10 30 20 cm /G Do Q q 10 0 0 10 0 10 cm /K Do Q q 10 0 0 10 20 10 cm /L Do Q q 10 0 0 10 10 10 cm BI /W 1 /H 1 /BPC 8 /CS /W ID `@0\nEI Q"
+        let p = Pdf.open(page_pdf_of("40", "40", std.bytes.of_str(content), space, [
+            stream_of("/N 3", wide),
+            stream_of("/N 1", soft),
+            std.bytes.of_str(hex_image(1, 1, "/ColorSpace [/ICCBased 5 0 R] /BitsPerComponent 8", "804020")),
+            std.bytes.of_str(hex_image(2, 1, "/ColorSpace [/Indexed [/ICCBased 5 0 R] 1 <000000 804020>] /BitsPerComponent 8", "0101")),
+            stream_of("/Type /XObject /Subtype /Image /Width 16 /Height 8 /ColorSpace [/ICCBased 5 0 R] /BitsPerComponent 8 /Filter /DCTDecode", jpeg),
+            std.bytes.of_str(hex_image(1, 1, "/ColorSpace [/ICCBased 6 0 R] /BitsPerComponent 8", "80")),
+            std.bytes.of_str(hex_image(2, 1, "/ColorSpace [/Indexed [/ICCBased 6 0 R] 1 <00 80>] /BitsPerComponent 8", "0101")),
+            stream_of("/Type /XObject /Subtype /Image /Width 16 /Height 8 /ColorSpace [/ICCBased 6 0 R] /BitsPerComponent 8 /Filter /DCTDecode", grey_jpeg),
+        ]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == 0
+        // 128, 64, 32 of the wide profile is 139, 57, 11; a grey of 128 with the soft curve is 146.
+        for (x, y, tol) in [(5u64, 5u64, 1u32), (5u64, 15u64, 1u32), (15u64, 15u64, 1u32), (25u64, 15u64, 4u32)] {
+            let v = shot.row(y)[x]
+            for (sh, want) in [(0u32, 139u32), (8u32, 57u32), (16u32, 11u32)] {
+                let got = (v >> sh) & 255
+                assert got + tol >= want && got <= want + tol
+            }
+        }
+        for (x, y) in [(15u64, 5u64), (35u64, 15u64), (5u64, 25u64)] { assert shot.row(y)[x] == 0xFF929292u32 }
+        let seen = shot.row(25)[25]
+        assert (seen & 255) >= 143 && (seen & 255) <= 149 && seen == (seen & 255) * 0x010101 | 0xFF000000u32
+        // Written inside the content: 96, 64, 48 is 102, 60, 41.
+        let v = shot.row(25)[15]
+        for (sh, want) in [(0u32, 102u32), (8u32, 60u32), (16u32, 41u32)] {
+            let got = (v >> sh) & 255
+            assert got + 1 >= want && got <= want + 1
+        }
     }
 }

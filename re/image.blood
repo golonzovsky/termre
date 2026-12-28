@@ -5,12 +5,11 @@ pub struct Cs {
     kind: u8
     n: u64
     base: u8
+    /// The table of an indexed space, in the components of its base; for one ink, what 256 tints of it from none to
+    /// full look like, red, green and blue.
     lookup: Vec<u8>
-    alt: u8 = 0
-    c0: Vec<f64> = []
-    c1: Vec<f64> = []
-    expo: f64 = 1.0
-    has_fn: bool = false
+    /// What a colour profile does to the colours, as `icc_tone` gives it; empty when they are sRGB as they stand.
+    tone: Vec<i32> = []
 }
 
 /// A decoded picture: a word a pixel, red in the low byte, alpha in the top one and multiplied into the colours.
@@ -69,17 +68,41 @@ pub fn colorspace(mut p: Pdf, res: Option<pdf.ObjId>, id: pdf.ObjId, depth: u64)
     if nm == "ICCBased" && items.len() > 1 {
         if p.resolve(items[1])? is .Some(s) {
             let n = p.num_of(s, "N", 3.0)?
-            return cs_simple(if n == 1.0 { 0 } else if n == 4.0 { 2 } else { 1 })
+            let out = cs_simple(if n == 1.0 { 0 } else if n == 4.0 { 2 } else { 1 })
+            if n != 4.0 && p.kind(s) is .Stream { .. } {
+                if p.tones.get_view(s) is .Some(known) { out.tone = known.to_owned() }
+                else {
+                    let profile: Vec<u8> = p.stream(s) catch { _ => Vec.new() }
+                    out.tone = icc_tone(profile, out.n)
+                    p.tones.insert(s, out.tone.clone())
+                }
+            }
+            return out
         }
     }
     if (nm == "Indexed" || nm == "I") && items.len() >= 4 && depth < 4 {
-        let base: u8 = 1
-        if p.resolve(items[1])? is .Some(b) { base = colorspace(mut p, res, b, depth + 1)?.kind }
+        let of = match p.resolve(items[1])? {
+            .Some(b) => colorspace(mut p, res, b, depth + 1)?,
+            .None => cs_simple(1),
+        }
         let lookup: Vec<u8> = []
         if p.resolve(items[3])? is .Some(l) {
             lookup = if p.kind(l) is .Stream { .. } { p.stream(l)? } else { p.bytes(l) }
         }
-        return Cs { kind: 3, n: 1, base, lookup }
+        // The table is in the colours of the profile, and is turned once.
+        if of.kind == 0 && of.tone.len() == 256 {
+            for i in 0..lookup.len() { lookup[i] = of.tone[lookup[i].to_u64()].to_u8() }
+        } else if of.kind == 1 && of.tone.len() == TONE_RGB {
+            let words: Vec<u32> = []
+            for i in 0..(lookup.len() / 3) { words.push(lookup[i * 3].to_u32() | lookup[i * 3 + 1].to_u32() << 8 | lookup[i * 3 + 2].to_u32() << 16) }
+            tone_words(of.tone, mut words[..])
+            for i in 0..words.len() {
+                lookup[i * 3] = (words[i] & 255).to_u8()
+                lookup[i * 3 + 1] = ((words[i] >> 8) & 255).to_u8()
+                lookup[i * 3 + 2] = ((words[i] >> 16) & 255).to_u8()
+            }
+        }
+        return Cs { kind: 3, n: 1, base: of.kind, lookup }
     }
     if (nm == "Separation" || nm == "DeviceN") && items.len() > 3 && depth < 4 {
         let n: u64 = 1
@@ -87,14 +110,33 @@ pub fn colorspace(mut p: Pdf, res: Option<pdf.ObjId>, id: pdf.ObjId, depth: u64)
             if p.resolve(items[1])? is .Some(names) { n = std.num.max(1u64, p.items(names).len()) }
         }
         let out = Cs { kind: 4, n, base: 0, lookup: [] }
-        if p.resolve(items[2])? is .Some(a) { out.alt = colorspace(mut p, res, a, depth + 1)?.kind }
-        if p.resolve(items[3])? is .Some(f) {
-            if n == 1 && p.num_of(f, "FunctionType", 0.0)? == 2.0 {
-                out.expo = p.num_of(f, "N", 1.0)?
-                if p.get(f, "C0")? is .Some(v) { out.c0 = p.nums(v)? }
-                if p.get(f, "C1")? is .Some(v) { out.c1 = p.nums(v)? }
-                out.has_fn = out.c1.len() > 0
-                if out.c0.len() != out.c1.len() { out.c0 = Vec.filled(out.c1.len(), 0.0) }
+        let alt: u8 = 0
+        if p.resolve(items[2])? is .Some(a) { alt = colorspace(mut p, res, a, depth + 1)?.kind }
+        if n == 1 && alt <= 2 {
+            if p.resolve(items[3])? is .Some(f) {
+                if p.tints.get_view(f) is .Some(known) {
+                    if known.len() > 0 && known[0] == alt {
+                        if known.len() == 769 { out.lookup = known[1..].to_vec() }
+                        return out
+                    }
+                }
+                let table: Vec<u8> = []
+                for i in 0..256u64 {
+                    let v = eval_fn(mut p, f, i.to_f64() / 255.0, 0)?
+                    if v.len() < (if alt == 1 { 3u64 } else if alt == 2 { 4u64 } else { 1u64 }) { break }
+                    let w = if alt == 2 { ink_word(ink_part(v[0]), ink_part(v[1]), ink_part(v[2]), ink_part(v[3])) }
+                        else if alt == 1 { ink_part(v[0]) | ink_part(v[1]) << 8 | ink_part(v[2]) << 16 }
+                        else { ink_part(v[0]) * 0x010101 }
+                    table.push((w & 255).to_u8())
+                    table.push(((w >> 8) & 255).to_u8())
+                    table.push(((w >> 16) & 255).to_u8())
+                }
+                let kept: Vec<u8> = [alt]
+                if table.len() == 768 {
+                    kept.push_bytes(table)
+                    out.lookup = move table
+                }
+                p.tints.insert(f, move kept)
             }
         }
         return out
@@ -102,6 +144,154 @@ pub fn colorspace(mut p: Pdf, res: Option<pdf.ObjId>, id: pdf.ObjId, depth: u64)
     if nm == "Lab" { return cs_simple(5) }
     let k = cs_by_name(nm)
     cs_simple(if k >= 0 { k.to_u8() } else { 0 })
+}
+
+/// How long the tone of a profile of three primaries is: 256 linear values of 4096 for each of red, green and blue,
+/// then the matrix that takes them to linear sRGB, times 4096, row by row.
+pub const TONE_RGB: u64 = 777
+
+fn be16(d: [u8], i: u64) -> u32 { at_or(d, i) << 8 | at_or(d, i + 1) }
+
+fn be32(d: [u8], i: u64) -> u32 { be16(d, i) << 16 | be16(d, i + 2) }
+
+/// A signed number of 16 bits and 16 more of fraction.
+fn fixed(d: [u8], i: u64) -> f64 {
+    let v = be32(d, i)
+    (if v >= 0x8000_0000 { v.to_f64() - 4294967296.0 } else { v.to_f64() }) / 65536.0
+}
+
+/// Where the tag named `name` lies in profile `d`, 0 when it has none.
+fn icc_tag(d: [u8], name: str) -> u64 {
+    let want = std.bytes.of_str(name)
+    let count = std.num.min(be32(d, 128).to_u64(), 200u64)
+    for t in 0..count {
+        let e = 132 + t * 12
+        if e + 12 > d.len() { break }
+        if d[e] == want[0] && d[e + 1] == want[1] && d[e + 2] == want[2] && d[e + 3] == want[3] {
+            let at = be32(d, e + 4).to_u64()
+            if at >= 128 && at + 12 <= d.len() { return at }
+        }
+    }
+    0
+}
+
+/// The curve at `at` in profile `d` for `x` from 0 to 1: how much light that value stands for.
+fn icc_curve(d: [u8], at: u64, x: f64) -> f64 {
+    let kind = be32(d, at)
+    if kind == 0x63757276 {
+        let count = be32(d, at + 8).to_u64()
+        if count == 0 { return x }
+        if count == 1 { return std.f64.pow(x, be16(d, at + 12).to_f64() / 256.0) }
+        let pos = x * (count - 1).to_f64()
+        let i = std.num.min(pos.to_u64(), count - 2)
+        let t = pos - i.to_f64()
+        return (be16(d, at + 12 + i * 2).to_f64() * (1.0 - t) + be16(d, at + 14 + i * 2).to_f64() * t) / 65535.0
+    }
+    if kind == 0x70617261 {
+        let form = be16(d, at + 8)
+        let g = fixed(d, at + 12)
+        if form == 0 { return std.f64.pow(x, g) }
+        let a = fixed(d, at + 16)
+        let b = fixed(d, at + 20)
+        let c = if form >= 2 { fixed(d, at + 24) } else { 0.0 }
+        let rise = std.f64.pow(std.num.max(a * x + b, 0.0f64), g)
+        if form == 1 { return if a * x + b >= 0.0 { rise } else { 0.0 } }
+        if form == 2 { return if a * x + b >= 0.0 { rise + c } else { c } }
+        let knee = fixed(d, at + 28)
+        if form == 3 { return if x >= knee { rise } else { c * x } }
+        if form == 4 { return if x >= knee { rise + fixed(d, at + 32) } else { c * x + fixed(d, at + 36) } }
+    }
+    x
+}
+
+/// The sRGB value, 0 to 1, that shows `v` of light.
+fn srgb_of_light(v: f64) -> f64 {
+    if v <= 0.0031308 { 12.92 * std.num.max(v, 0.0f64) } else { 1.055 * std.f64.pow(std.num.min(v, 1.0f64), 1.0 / 2.4) - 0.055 }
+}
+
+/// What turns the colours of ICC profile `d` of `n` components into sRGB. For three components made of primaries
+/// and their curves, `TONE_RGB` numbers; for grey with a curve, the 256 greys. Empty for any other profile, and for
+/// one whose colours are within a level of sRGB already.
+pub fn icc_tone(d: [u8], n: u64) -> Vec<i32> {
+    if d.len() < 132 || be32(d, 20) != 0x58595A20 || icc_tag(d, "A2B0") != 0 { return [] }
+    if n == 1 {
+        let k = icc_tag(d, "kTRC")
+        if be32(d, 16) != 0x47524159 || k == 0 { return [] }
+        let out: Vec<i32> = []
+        let off: i32 = 0
+        for i in 0..256i32 {
+            let v = (srgb_of_light(icc_curve(d, k, i.to_f64() / 255.0)) * 255.0 + 0.5).to_i32()
+            off = std.num.max(off, if v > i { v - i } else { i - v })
+            out.push(v)
+        }
+        return if off > 1 { out } else { [] }
+    }
+    let tags = [icc_tag(d, "rXYZ"), icc_tag(d, "gXYZ"), icc_tag(d, "bXYZ"), icc_tag(d, "rTRC"), icc_tag(d, "gTRC"), icc_tag(d, "bTRC")]
+    if n != 3 || be32(d, 16) != 0x52474220 { return [] }
+    for t in tags { if t == 0 { return [] } }
+    let out: Vec<i32> = []
+    for c in 0..3u64 {
+        for i in 0..256u64 { out.push((std.num.clamp(icc_curve(d, tags[3 + c], i.to_f64() / 255.0), 0.0f64, 1.0f64) * 4096.0 + 0.5).to_i32()) }
+    }
+    // From the profile's connection space, lit by D50, to linear sRGB.
+    let back = [3.1338561f64, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.0334540, 0.0719453, -0.2289914, 1.4052427]
+    for row in 0..3u64 {
+        for c in 0..3u64 {
+            let sum: f64 = 0.0
+            for k in 0..3u64 { sum += back[row * 3 + k] * fixed(d, tags[c] + 8 + k * 4) }
+            out.push((sum * 4096.0 + (if sum < 0.0 { -0.5 } else { 0.5 })).to_i32())
+        }
+    }
+    // Most profiles say sRGB in their own words.
+    let probe: Vec<u32> = []
+    for r in [0u32, 64, 128, 192, 255] { for g in [0u32, 64, 128, 192, 255] { for b in [0u32, 64, 128, 192, 255] { probe.push(r | g << 8 | b << 16) } } }
+    let was = probe.clone()
+    tone_words(out, mut probe[..])
+    for i in 0..was.len() {
+        for sh in [0u32, 8, 16] {
+            let a = ((was[i] >> sh) & 255).to_i32()
+            let b = ((probe[i] >> sh) & 255).to_i32()
+            if a - b > 1 || b - a > 1 { return out }
+        }
+    }
+    []
+}
+
+/// Turns the red, green and blue of each word of `px` from a profile's colours into sRGB by `tone`; what lies above
+/// them in the word stays.
+pub fn tone_words(tone: [i32], mut px: [u32]) {
+    if tone.len() != TONE_RGB { return }
+    let show: Vec<u8> = []
+    for i in 0..4097u64 { show.push((srgb_of_light(i.to_f64() / 4096.0) * 255.0 + 0.5).to_u8()) }
+    let last: u32 = 0xffff_ffff
+    let made: u32 = 0
+    for i in 0..px.len() {
+        let v = px[i] & 0x00ff_ffff
+        if v != last {
+            last = v
+            let r = tone[(v & 255).to_u64()]
+            let g = tone[256 + ((v >> 8) & 255).to_u64()]
+            let b = tone[512 + (v >> 16).to_u64()]
+            made = 0
+            for row in 0..3u64 {
+                let sum = (tone[768 + row * 3] * r + tone[769 + row * 3] * g + tone[770 + row * 3] * b + 2048) >> 12
+                made |= show[std.num.clamp(sum, 0i32, 4096i32).to_u64()].to_u32() << (row * 8).to_u32()
+            }
+        }
+        px[i] = (px[i] & 0xff00_0000) | made
+    }
+}
+
+/// The colour that components `r`, `g` and `b`, each 0 to 1, of a profile stand for.
+pub fn tone_color(tone: [i32], r: f64, g: f64, b: f64) -> u32 {
+    if tone.len() != TONE_RGB { return ink_part(r) | ink_part(g) << 8 | ink_part(b) << 16 }
+    let lit = [tone[ink_part(r).to_u64()], tone[256 + ink_part(g).to_u64()], tone[512 + ink_part(b).to_u64()]]
+    let made: u32 = 0
+    for row in 0..3u64 {
+        let sum = (tone[768 + row * 3] * lit[0] + tone[769 + row * 3] * lit[1] + tone[770 + row * 3] * lit[2] + 2048) >> 12
+        made |= ink_part(srgb_of_light(sum.to_f64() / 4096.0)) << (row * 8).to_u32()
+    }
+    made
 }
 
 fn at_or(d: [u8], i: u64) -> u32 {
@@ -181,7 +371,8 @@ pub fn ink_color(c: f64, m: f64, y: f64, k: f64) -> gfx.Color {
 fn rgb_of(cs: Cs, comp: [u32], invert: bool) -> u32 {
     if cs.kind == 0 || cs.kind == 5 {
         let g = if invert { 255 - comp[0] } else { comp[0] }
-        return g | g << 8 | g << 16
+        let seen = if cs.tone.len() == 256 { cs.tone[std.num.min(g, 255u32).to_u64()].to_u32() } else { g }
+        return seen | seen << 8 | seen << 16
     }
     if cs.kind == 1 { return comp[0] | comp[1] << 8 | comp[2] << 16 }
     if cs.kind == 2 { return ink_word(comp[0], comp[1], comp[2], comp[3]) }
@@ -192,6 +383,10 @@ fn rgb_of(cs: Cs, comp: [u32], invert: bool) -> u32 {
         if cs.base == 2 { return ink_word(at_or(l, i * 4), at_or(l, i * 4 + 1), at_or(l, i * 4 + 2), at_or(l, i * 4 + 3)) }
         let g = at_or(l, i)
         return g | g << 8 | g << 16
+    }
+    if cs.lookup.len() == 768 {
+        let i = (if invert { 255 - comp[0] } else { comp[0] }).to_u64() * 3
+        return cs.lookup[i].to_u32() | cs.lookup[i + 1].to_u32() << 8 | cs.lookup[i + 2].to_u32() << 16
     }
     let m: u32 = 0
     for c in 0..cs.n { if comp[c] > m { m = comp[c] } }
@@ -209,7 +404,7 @@ fn palette(cs: Cs, invert: bool) -> Vec<u32> {
 /// One row of `count` pixels of 8-bit components as opaque words.
 fn row_words(cs: Cs, pal: [u32], inks: [u64], invert: bool, d: [u8], count: u64, mut out: [u32]) {
     let n = cs.n
-    if cs.kind == 0 || cs.kind == 3 || cs.kind == 5 {
+    if cs.kind == 0 || cs.kind == 3 || cs.kind == 5 || cs.lookup.len() == 768 {
         for x in 0..count { out[x] = pal[d[x * n].to_u64()] }
     } else if cs.kind == 1 {
         for x in 0..count { out[x] = d[x * 3].to_u32() | d[x * 3 + 1].to_u32() << 8 | d[x * 3 + 2].to_u32() << 16 | 0xff00_0000 }
@@ -290,6 +485,13 @@ fn row_words_small(pal: [u32], bpc: u64, d: [u8], count: u64, mut out: [u32]) {
 }
 
 /// Samples as opaque pixels, averaged over `f` by `f` blocks when `f` is more than 1.
+/// `pix`, made of the samples of `cs`, in sRGB: the colours of a profile of three primaries are turned here, after any
+/// averaging, and every other space was turned as its samples were read.
+pub fn toned(cs: Cs, move pix: Pix) -> Pix {
+    if cs.kind == 1 && cs.tone.len() == TONE_RGB { tone_words(cs.tone, mut pix.px[..]) }
+    pix
+}
+
 pub fn samples_rgba(cs: Cs, w: u64, h: u64, bpc: u64, invert: bool, d: [u8], f: u64) -> Pix {
     let n = cs.n
     let ow = if f > 1 { w / f } else { w }
@@ -451,8 +653,11 @@ fn opaque_words(d: [u8], n: u64) -> Vec<u32> {
     out
 }
 
+/// As large a picture as the decoder can hold: a scan of a whole sheet at 600 dpi is over its usual limit.
+fn roomy() -> image.Caps { image.Caps { max_pixels: image.MAX_RASTER_PIXELS } }
+
 fn decode_picture(bytes: [u8]) -> Option<Pix> {
-    let img = try { image.decode(bytes, image.Caps.default())? } catch { _ => return .None }
+    let img = try { image.decode(bytes, roomy())? } catch { _ => return .None }
     .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: opaque_words(img.pixels, img.w.to_u64() * img.h.to_u64()) })
 }
 
@@ -460,7 +665,7 @@ fn decode_picture(bytes: [u8]) -> Option<Pix> {
 fn decode_jpeg(bytes: [u8], shrink: u64) -> Option<Pix> {
     let scale: u32 = if shrink >= 8 { 1 } else if shrink >= 4 { 2 } else if shrink >= 2 { 4 } else { 8 }
     if scale == 8 { return decode_picture(bytes) }
-    let img = try { image.jpeg_decode(bytes, image.Caps.default(), scale)? } catch { _ => return decode_picture(bytes) }
+    let img = try { image.jpeg_decode(bytes, roomy(), scale)? } catch { _ => return decode_picture(bytes) }
     .Some(Pix { w: img.w.to_i32(), h: img.h.to_i32(), px: opaque_words(img.pixels, img.w.to_u64() * img.h.to_u64()) })
 }
 
@@ -892,6 +1097,28 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
             .None => false,
         }
         pix = if four { cmyk_picture(p.raw_stream(x), inverted(mut p, x)?, shrink) } else { decode_jpeg(p.raw_stream(x), shrink) }
+        if !four {
+            // One component that is not plain grey: an ink, a table, or grey the other way round.
+            let cs = match p.get(x, "ColorSpace")? {
+                .Some(c) => colorspace(mut p, res, c, 0)?,
+                .None => cs_simple(1),
+            }
+            let inv = inverted(mut p, x)?
+            if cs.n == 1 && (cs.kind == 3 || cs.kind == 4 || inv || cs.tone.len() == 256) {
+                if std.mem.take(mut pix) is .Some(grey) {
+                    let got = move grey
+                    let pal = palette(cs, inv)
+                    for i in 0..got.px.len() { got.px[i] = pal[(got.px[i] & 255).to_u64()] }
+                    pix = .Some(move got)
+                }
+            } else if cs.kind == 1 && cs.tone.len() == TONE_RGB {
+                if std.mem.take(mut pix) is .Some(seen) {
+                    let got = move seen
+                    tone_words(cs.tone, mut got.px[..])
+                    pix = .Some(move got)
+                }
+            }
+        }
     } else {
         let fax = fl.len() == 1 && (fl[0] == "CCITTFaxDecode" || fl[0] == "CCF")
         let jb = fl.len() == 1 && fl[0] == "JBIG2Decode"
@@ -916,7 +1143,7 @@ pub fn load_image(mut p: Pdf, res: Option<pdf.ObjId>, x: pdf.ObjId, fill: gfx.Co
                 .None => cs_simple(0),
             }
             let grey = plain && bpc == 1 && cs.kind == 0
-            pix = .Some(if grey { bits_rgba(w, h, shrink, false, inv, data, fill) } else { samples_rgba(cs, w, h, bpc, inv, data, shrink) })
+            pix = .Some(if grey { bits_rgba(w, h, shrink, false, inv, data, fill) } else { toned(cs, samples_rgba(cs, w, h, bpc, inv, data, shrink)) })
             if bpc == 1 { bits = move data }
             if grey { return pix }
         }

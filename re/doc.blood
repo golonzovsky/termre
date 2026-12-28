@@ -4,6 +4,11 @@ pub struct Pdf {
     data: Vec<u8>
     doc: pdf.Doc
     pages: Vec<pdf.PageInfo>
+    /// What each colour profile read so far does to its colours, by the object that holds it.
+    tones: Map<pdf.ObjId, Vec<i32>>
+    /// What each tint function sampled so far gives for one ink, by the function's object: the kind of the space
+    /// its colours are in, then the 256 colours.
+    tints: Map<pdf.ObjId, Vec<u8>>
 }
 
 pub struct Page {
@@ -19,7 +24,7 @@ pub struct Page {
 pub fn Pdf.open(move data: Vec<u8>) -> Pdf fails { pdf.Error } {
     let doc = pdf.parse_doc(data)?
     let pages = pdf.collect_pages(data, mut doc)?
-    Pdf { data, doc, pages }
+    Pdf { data, doc, pages, tones: Map.new(), tints: Map.new() }
 }
 
 /// Whether the parser has kept so many objects that it is near its limit and should start over.
@@ -31,6 +36,8 @@ pub fn Pdf.crowded(p: Pdf) -> bool {
 pub fn Pdf.reopen(mut p: Pdf) fails { pdf.Error } {
     let doc = pdf.parse_doc(p.data)?
     p.doc = move doc
+    p.tones = Map.new()
+    p.tints = Map.new()
     p.pages = pdf.collect_pages(p.data, mut p.doc)?
 }
 
@@ -76,6 +83,16 @@ pub fn Pdf.names(p: Pdf, dict: pdf.ObjId) -> Map<str, pdf.ObjId> {
         let name = std.text.from_utf8_lossy(key.view_of())
         if out.lookup(name) is .None { out.insert(name, all[i].val) }
     }
+    out
+}
+
+/// What a dictionary holds, without the names.
+pub fn Pdf.vals(p: Pdf, dict: pdf.ObjId) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    let .Dict { start, len } = pdf.arena_get(p.doc.arena, dict) else { return out }
+    let all = p.doc.arena.entries()
+    if start.to_u64() + len.to_u64() > all.len() { return out }
+    for i in start.to_u64()..(start.to_u64() + len.to_u64()) { out.push(all[i].val) }
     out
 }
 

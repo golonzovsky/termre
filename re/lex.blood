@@ -6,8 +6,10 @@ pub enum Val {
     Str(Vec<u8>)
     Arr(Vec<Val>)
     Op(str)
-    Dict
+    /// The names and values of a dictionary, one after the other.
+    Dict(Vec<Val>)
     ArrEnd
+    DictEnd
     End
 }
 
@@ -136,20 +138,14 @@ pub fn next_val(d: [u8], mut at: u64) -> Val {
         if c == 40 { return .Str(lit_string(d, mut at)) }
         if c == 60 {
             if at + 1 < n && d[at + 1] == 60 {
-                let depth: u64 = 0
-                while at < n {
-                    if at + 1 < n && d[at] == 60 && d[at + 1] == 60 {
-                        depth += 1
-                        at += 2
-                    } else if at + 1 < n && d[at] == 62 && d[at + 1] == 62 {
-                        depth -= 1
-                        at += 2
-                        if depth == 0 { break }
-                    } else if d[at] == 40 {
-                        lit_string(d, mut at)
-                    } else { at += 1 }
+                at += 2
+                let items: Vec<Val> = []
+                loop {
+                    let v = next_val(d, mut at)
+                    if v is .DictEnd | .End { break }
+                    items.push(v)
                 }
-                return .Dict
+                return .Dict(items)
             }
             return .Str(hex_string(d, mut at))
         }
@@ -166,6 +162,10 @@ pub fn next_val(d: [u8], mut at: u64) -> Val {
         if c == 93 {
             at += 1
             return .ArrEnd
+        }
+        if c == 62 && at + 1 < n && d[at + 1] == 62 {
+            at += 2
+            return .DictEnd
         }
         if (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46 { return .Num(real_at(d, mut at)) }
         if is_delim(c) {

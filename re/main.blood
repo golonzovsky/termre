@@ -29,7 +29,7 @@ fn render_cmd(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError,
     let t2 = std.sys.Clock.now()
     let img = shot.image()
     let st = shot.stats
-    let line = "pages=${p.pages.len()} size=${img.w}x${img.h} open_ms=${(t1 - t0) / 1_000_000} render_ms=${(t2 - t1) / 1_000_000} glyphs=${st.glyphs} missing=${st.missing} fonts_failed=${st.fonts_failed} images=${st.images} drawn=${st.drawn} shadings=${st.shadings} errors=${st.errors}\n"
+    let line = "pages=${p.pages.len()} size=${img.w}x${img.h} open_ms=${(t1 - t0) / 1_000_000} render_ms=${(t2 - t1) / 1_000_000} glyphs=${st.glyphs} missing=${st.missing} fonts_failed=${st.fonts_failed} images=${st.images} drawn=${st.drawn} shadings=${st.shadings} errors=${st.errors} tilings=${st.tilings} groups=${st.groups} masks=${st.masks} clips=${st.clips} gaps=${st.gaps()}\n"
     let png = image.png_encode(img)?
     std.sys.Fs.write(args[3], png)?
     std.sys.Stdio.write_out(line)?

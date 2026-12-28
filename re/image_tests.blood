@@ -234,3 +234,150 @@ test "inks mix into the colours a press makes of them" {
     let grey = ink_color(0.0, 0.0, 0.0, 2.0)
     assert fill_word(grey) == ink_word(0, 0, 0, 255)
 }
+
+priv fn t_be32(mut out: Vec<u8>, v: u32) { for sh in [24u32, 16, 8, 0] { out.push(((v >> sh) & 255).to_u8()) } }
+
+priv fn t_fixed(mut out: Vec<u8>, v: f64) {
+    let whole = (v * 65536.0 + (if v < 0.0 { -0.5 } else { 0.5 })).to_i64()
+    t_be32(mut out, (if whole < 0 { whole + 4294967296 } else { whole }).to_u32())
+}
+
+/// A colour of a profile's connection space as a tag.
+priv fn t_xyz(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("XYZ ")
+    t_be32(mut out, 0)
+    for v in [x, y, z] { t_fixed(mut out, v) }
+    out
+}
+
+/// A curve as a tag: no numbers is a straight line, one is a power in 256ths, more are a table.
+priv fn t_curve(points: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("curv")
+    t_be32(mut out, 0)
+    t_be32(mut out, points.len().to_u32())
+    for v in points {
+        out.push((v >> 8).to_u8())
+        out.push((v & 255).to_u8())
+    }
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+/// The curve sRGB has, as a tag of numbers for a formula.
+priv fn t_srgb_curve() -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("para")
+    t_be32(mut out, 0)
+    t_be32(mut out, 3u32 << 16)
+    for v in [2.4f64, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] { t_fixed(mut out, v) }
+    out
+}
+
+/// A profile for colours of kind `space` holding `tags`.
+pub fn t_profile(space: str, tags: [(str, Vec<u8>)]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128, 0)
+    let kind = std.bytes.of_str(space)
+    let pcs = std.bytes.of_str("XYZ ")
+    for i in 0..4u64 {
+        out[16 + i] = kind[i]
+        out[20 + i] = pcs[i]
+    }
+    t_be32(mut out, tags.len().to_u32())
+    let at = 132 + tags.len() * 12
+    for (name, body) in tags {
+        out.push_bytes(std.bytes.of_str(name))
+        t_be32(mut out, at.to_u32())
+        t_be32(mut out, body.len().to_u32())
+        at += body.len()
+    }
+    for (_, body) in tags { out.push_bytes(body) }
+    out
+}
+
+/// Three primaries, those of sRGB or wider ones, each with `curve`.
+pub fn t_rgb_profile(wide: bool, curve: Vec<u8>) -> Vec<u8> {
+    let prim = if wide { [0.5151f64, 0.2412, -0.0011, 0.2919, 0.6922, 0.0419, 0.1572, 0.0666, 0.7841] }
+        else { [0.4360747f64, 0.2225045, 0.0139322, 0.3850649, 0.7168786, 0.0971045, 0.1430804, 0.0606169, 0.7141733] }
+    t_profile("RGB ", [
+        ("rXYZ", t_xyz(prim[0], prim[1], prim[2])), ("gXYZ", t_xyz(prim[3], prim[4], prim[5])), ("bXYZ", t_xyz(prim[6], prim[7], prim[8])),
+        ("rTRC", curve.clone()), ("gTRC", curve.clone()), ("bTRC", curve.clone()),
+    ])
+}
+
+priv fn t_near(got: u32, r: u32, g: u32, b: u32) -> bool {
+    let off: u32 = 0
+    for (sh, want) in [(0u32, r), (8u32, g), (16u32, b)] {
+        let v = (got >> sh) & 255
+        off = std.num.max(off, if v > want { v - want } else { want - v })
+    }
+    off <= 1
+}
+
+test "a profile of three primaries and curves turns its colours into sRGB, and one that is sRGB turns nothing" {
+    // sRGB in its own words, by formula: nothing to do.
+    assert icc_tone(t_rgb_profile(false, t_srgb_curve()), 3).len() == 0
+    // Wider primaries with the same curve.
+    let wide = icc_tone(t_rgb_profile(true, t_srgb_curve()), 3)
+    assert wide.len() == TONE_RGB
+    let px: Vec<u32> = [0xAB204080u32, 0xAB204080, 0x000000FF, 0x0000FF00, 0x00FFFFFF, 0]
+    tone_words(wide, mut px[..])
+    assert t_near(px[0], 138, 59, 21) && px[0] >> 24 == 0xAB && px[1] == px[0]
+    assert px[2] == 0xFF && px[3] == 0xFF00 && px[4] == 0xFFFFFF && px[5] == 0
+    assert t_near(tone_color(wide, 128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0), 138, 59, 21)
+    // The curve as a power and as a table of one step: a straight line.
+    let power = icc_tone(t_rgb_profile(true, t_curve([563])), 3)
+    assert t_near(tone_color(power, 128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0), 139, 57, 11) && power[128] == 900
+    // Each primary has its own curve.
+    let srgb = [0.4360747f64, 0.2225045, 0.0139322, 0.3850649, 0.7168786, 0.0971045, 0.1430804, 0.0606169, 0.7141733]
+    let mixed = icc_tone(t_profile("RGB ", [
+        ("rXYZ", t_xyz(srgb[0], srgb[1], srgb[2])), ("gXYZ", t_xyz(srgb[3], srgb[4], srgb[5])), ("bXYZ", t_xyz(srgb[6], srgb[7], srgb[8])),
+        ("rTRC", t_curve([])), ("gTRC", t_curve([563])), ("bTRC", t_curve([768])),
+    ]), 3)
+    let one: Vec<u32> = [0x00808080u32]
+    tone_words(mixed, mut one[..])
+    assert one[0] == 0x006481BCu32 && mixed[128] == 2056 && mixed[256 + 128] == 900 && mixed[512 + 128] == 518
+    // sRGB as the usual profile has it, primaries to four places and a table for the curve: a level off here and there.
+    let points: Vec<u32> = []
+    for i in 0..1024u32 {
+        let x = i.to_f64() / 1023.0
+        let light = if x < 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+        points.push((light * 65535.0 + 0.5).to_u32())
+    }
+    let usual = t_profile("RGB ", [
+        ("rXYZ", t_xyz(0.4361, 0.2225, 0.0139)), ("gXYZ", t_xyz(0.3851, 0.7169, 0.0971)), ("bXYZ", t_xyz(0.1431, 0.0606, 0.7141)),
+        ("rTRC", t_curve(points)), ("gTRC", t_curve(points)), ("bTRC", t_curve(points)),
+    ])
+    assert icc_tone(usual, 3).len() == 0
+    let soft = icc_tone(t_rgb_profile(false, t_curve([461])), 3)
+    assert t_near(tone_color(soft, 128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0), 146, 81, 43)
+    let line = icc_tone(t_rgb_profile(false, t_curve([])), 3)
+    let two = icc_tone(t_rgb_profile(false, t_curve([0, 65535])), 3)
+    assert line.len() == TONE_RGB && line == two && line[128] == 2056 && line[256 + 255] == 4096
+    // Grey: by a power, and by a table.
+    let grey = icc_tone(t_profile("GRAY", [("kTRC", t_curve([461]))]), 1)
+    assert grey.len() == 256 && grey[128] == 146 && grey[64] == 81 && grey[0] == 0 && grey[255] == 255
+    let table = icc_tone(t_profile("GRAY", [("kTRC", t_curve([0, 13107, 65535]))]), 1)
+    assert table[128] == 124 && table[64] == 89
+    assert icc_tone(t_profile("GRAY", [("kTRC", t_srgb_curve())]), 1).len() == 0
+    // What is not such a profile is left alone: one with a table for whole colours, one cut short, one of another kind.
+    let full = t_rgb_profile(true, t_srgb_curve())
+    assert icc_tone(full[0..300], 3).len() == 0 && icc_tone(full[0..100], 3).len() == 0 && icc_tone(full, 1).len() == 0
+    let lut = t_profile("RGB ", [("A2B0", t_curve([])), ("rXYZ", t_xyz(0.5151, 0.2412, -0.0011)), ("gXYZ", t_xyz(0.2919, 0.6922, 0.0419)), ("bXYZ", t_xyz(0.1572, 0.0666, 0.7841)), ("rTRC", t_curve([563])), ("gTRC", t_curve([563])), ("bTRC", t_curve([563]))])
+    assert icc_tone(lut, 3).len() == 0
+    let no_blue = t_profile("RGB ", [("rXYZ", t_xyz(0.5151, 0.2412, -0.0011)), ("gXYZ", t_xyz(0.2919, 0.6922, 0.0419)), ("rTRC", t_curve([563])), ("gTRC", t_curve([563])), ("bTRC", t_curve([563]))])
+    assert icc_tone(no_blue, 3).len() == 0
+}
+
+test "profile bytes that are not a profile never trap" (seed: u64) {
+    let d = noise(300 + seed % 500)
+    for i in 0..4u64 { d[20 + i] = std.bytes.of_str("XYZ ")[i] }
+    for (at, name) in [(132u64, "rXYZ"), (144u64, "gXYZ"), (156u64, "bXYZ"), (168u64, "rTRC"), (180u64, "gTRC"), (192u64, "bTRC"), (204u64, "kTRC")] {
+        for i in 0..4u64 { d[at + i] = std.bytes.of_str(name)[i] }
+    }
+    for space in ["RGB ", "GRAY"] {
+        for i in 0..4u64 { d[16 + i] = std.bytes.of_str(space)[i] }
+        let tone = icc_tone(d, if space == "GRAY" { 1 } else { 3 })
+        assert tone.len() == 0 || tone.len() == 256 || tone.len() == TONE_RGB
+        let px: Vec<u32> = [0x00FFFFFFu32, 0x00123456, 0]
+        tone_words(tone, mut px[..])
+    }
+}

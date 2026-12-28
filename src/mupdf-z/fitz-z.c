@@ -9,29 +9,40 @@
 #include <stdlib.h>
 #include <time.h>
 
-// The Blood engine does the work unless RE_ENGINE=mupdf; mupdf still opens the file and is the fallback.
+// The Blood engine does the work unless RE_ENGINE=mupdf; mupdf still opens the file and is the fallback, also for a
+// page on which Blood says it left something out, unless RE_ENGINE=blood.
 static pthread_mutex_t re_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { fz_document *doc; uint64_t handle; } re_docs[8];
+// `left` has a bit for each page Blood could not draw as written: those are mupdf's from then on.
+static struct { fz_document *doc; uint64_t handle; uint8_t *left; int pages; } re_docs[8];
 static int re_next;
 static __thread int re_entered;
 
-static int re_enabled(void) {
-  static int on = -1;
-  if (on < 0) {
+// 0 for mupdf alone, 1 for Blood with mupdf where Blood falls short, 2 for Blood whatever it leaves out.
+static int re_mode(void) {
+  static int mode = -1;
+  if (mode < 0) {
     const char *e = getenv("RE_ENGINE");
-    on = !(e && !strcmp(e, "mupdf"));
+    mode = e && !strcmp(e, "mupdf") ? 0 : e && !strcmp(e, "blood") ? 2 : 1;
   }
-  return on;
+  return mode;
+}
+
+static int re_enabled(void) { return re_mode() != 0; }
+
+// Closes what slot `i` holds. Call with the engine locked.
+static void re_clear(int i) {
+  if (re_docs[i].handle) re_close(re_docs[i].handle);
+  free(re_docs[i].left);
+  re_docs[i].doc = NULL;
+  re_docs[i].handle = 0;
+  re_docs[i].left = NULL;
+  re_docs[i].pages = 0;
 }
 
 // Forgets `doc`. Call with the engine locked.
 static void re_forget(fz_document *doc) {
   for (int i = 0; i < 8; i++)
-    if (re_docs[i].doc == doc) {
-      if (re_docs[i].handle) re_close(re_docs[i].handle);
-      re_docs[i].doc = NULL;
-      re_docs[i].handle = 0;
-    }
+    if (re_docs[i].doc == doc) re_clear(i);
 }
 
 static void re_track(fz_document *doc, const char *filename) {
@@ -45,7 +56,7 @@ static void re_track(fz_document *doc, const char *filename) {
     if (!re_docs[i].doc) slot = i;
   if (slot < 0) {
     slot = re_next++ % 8;
-    if (re_docs[slot].handle) re_close(re_docs[slot].handle);
+    re_clear(slot);
   }
   re_docs[slot].doc = doc;
   re_docs[slot].handle = re_open((const uint8_t *)filename, strlen(filename));
@@ -98,8 +109,11 @@ static int re_draw(fz_page *page, fz_matrix ctm, fz_pixmap *pix) {
   pthread_mutex_lock(&re_mu);
   if (!re_entered) { blood_thread_enter(); re_entered = 1; }
   uint64_t handle = 0;
+  int slot = 0;
   for (int i = 0; i < 8; i++)
-    if (re_docs[i].doc == page->doc) handle = re_docs[i].handle;
+    if (re_docs[i].doc == page->doc) { handle = re_docs[i].handle; slot = i; }
+  int n = page->number;
+  if (handle && re_docs[slot].left && n >= 0 && n < re_docs[slot].pages && (re_docs[slot].left[n >> 3] >> (n & 7) & 1)) handle = 0;
   if (handle) {
     size_t need = (size_t)pix->w * (size_t)pix->h * 3;
     // Blood writes its rows only once the page has been drawn, so a pixmap without padding can take them directly.
@@ -115,12 +129,24 @@ static int re_draw(fz_page *page, fz_matrix ctm, fz_pixmap *pix) {
       ok = 1;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    uint64_t counts[8];
+    uint32_t gaps = ok ? re_gaps(handle, counts, 8) : 0;
+    if (gaps && re_mode() == 1) {
+      if (!re_docs[slot].left) {
+        re_docs[slot].pages = re_page_count(handle);
+        if (re_docs[slot].pages > 0) re_docs[slot].left = calloc(((size_t)re_docs[slot].pages + 7) / 8, 1);
+      }
+      if (re_docs[slot].left && n >= 0 && n < re_docs[slot].pages) re_docs[slot].left[n >> 3] |= (uint8_t)(1 << (n & 7));
+      // The caller gave a white pixmap and mupdf draws on what is there.
+      for (int y = 0; y < pix->h; y++) memset(pix->samples + (size_t)y * (size_t)pix->stride, 255, (size_t)pix->w * 3);
+      ok = 0;
+    }
     const char *log = getenv("RE_ENGINE_LOG");
     if (log) {
       FILE *f = fopen(log, "a");
       if (f) {
-        fprintf(f, "page=%d zoom=%.3f size=%dx%d ok=%d ms=%.1f\n", page->number + 1, ctm.a, pix->w, pix->h, ok,
-                (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+        fprintf(f, "page=%d zoom=%.3f size=%dx%d ok=%d ms=%.1f gaps=%u\n", page->number + 1, ctm.a, pix->w, pix->h, ok,
+                (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6, gaps);
         fclose(f);
       }
     }
