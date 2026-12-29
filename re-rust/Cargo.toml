@@ -1,0 +1,36 @@
+[package]
+name = "re"
+version = "0.1.0"
+edition = "2021"
+description = "termre's PDF engine in Rust: the same C interface as the Blood engine in re/, for comparison"
+publish = false
+
+[lib]
+name = "re"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "re-rust"
+path = "src/bin/re-rust.rs"
+
+[dependencies]
+lopdf = { version = "0.48", default-features = false }
+tiny-skia = "0.12"
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "glyph-names"] }
+zune-jpeg = "0.5"
+miniz_oxide = "0.9"
+weezl = "0.2"
+png = "0.18"
+owned_ttf_parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "glyph-names"] }
+bytemuck = "1"
+ab_glyph_rasterizer = "0.1"
+
+[profile.release]
+opt-level = 3
+debug = 1
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
