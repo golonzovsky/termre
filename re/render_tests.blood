@@ -139,7 +139,7 @@ test "a picture that lands on fewer pixels is kept at that size, and drawn the s
         let p = Pdf.open(page_pdf_with("20", "20", "q 11 0 0 9 3 4 cm /P Do Q", "/XObject << /P 5 0 R >>", [ramp_image()]))?
         let cache = Cache.new()
         let first = render_page(mut p, mut cache, 0, 1.0)?
-        let .Some(kept) = cache.images.lookup(5) else { assert false; return }
+        let .Some(kept) = cache.images.lookup(sized_key(5, 11, 9, false)) else { assert false; return }
         assert kept.img.w == 11 && kept.img.h == 9 && !kept.full && kept.sized && !kept.turned
         assert first.row(6)[8] == 0xFFFFFFFFu32 && first.row(7)[3] != 0xFFFFFFFFu32 && first.row(15)[13] != 0xFFFFFFFFu32 && first.row(16)[8] == 0xFFFFFFFFu32
         // Its corners are near those of the samples: blue falls from the top, red grows to the right.
@@ -148,11 +148,12 @@ test "a picture that lands on fewer pixels is kept at that size, and drawn the s
         for j in 0..20u64 { assert again.row(j) == first.row(j) }
         // Far larger, it is read again and kept whole, which then serves a smaller size too; a new cache draws the first again.
         let _ = render_page(mut p, mut cache, 0, 4.0)?
-        let .Some(big) = cache.images.lookup(5) else { assert false; return }
+        let .Some(big) = cache.images.lookup(plain_key(5, 1)) else { assert false; return }
         assert big.img.w == 16 && big.img.h == 16 && big.full && !big.sized
+        // Smaller: halved from the one kept whole, then brought to six by five pixels; the whole one stays.
         let _ = render_page(mut p, mut cache, 0, 0.5)?
-        let .Some(small) = cache.images.lookup(5) else { assert false; return }
-        assert small.img.w == 16 && !small.sized
+        let .Some(small) = cache.images.lookup(sized_key(5, 6, 5, false)) else { assert false; return }
+        assert small.sized && cache.images.len() == 3 && cache.images.lookup(plain_key(5, 1)) is .Some(_)
         let cold = Cache.new()
         let third = render_page(mut p, mut cold, 0, 1.0)?
         for j in 0..20u64 { assert third.row(j) == first.row(j) }
@@ -177,13 +178,13 @@ test "a picture that lands upside down is kept turned over, and one drawn larger
         let a = render_page(mut up, mut c0, 0, 1.0)?
         for _ in 0..2 {
             let b = render_page(mut down, mut c1, 0, 1.0)?
-            let .Some(kept) = c1.images.lookup(5) else { assert false; return }
+            let .Some(kept) = c1.images.lookup(sized_key(5, 11, 9, true)) else { assert false; return }
             assert kept.sized && kept.turned && !kept.full && kept.img.w == 11 && kept.img.h == 9
             for j in 0..20u64 { assert b.row(j) == a.row(if j >= 7 && j < 16 { 22 - j } else { j }) }
         }
         // Twice the zoom: 22 by 18 pixels from 16 by 16 samples.
         let big = render_page(mut up, mut c0, 0, 2.0)?
-        let .Some(kept) = c0.images.lookup(5) else { assert false; return }
+        let .Some(kept) = c0.images.lookup(sized_key(5, 22, 18, false)) else { assert false; return }
         assert kept.sized && !kept.turned && !kept.full && kept.img.w == 22 && kept.img.h == 18
         assert big.row(14)[6] >> 16 & 255 > 220 && big.row(31)[6] >> 16 & 255 < 60 && big.row(14)[27] & 255 > 200 && big.row(13)[6] == 0xFFFFFFFFu32
         let again = render_page(mut up, mut c0, 0, 2.0)?
@@ -191,25 +192,58 @@ test "a picture that lands upside down is kept turned over, and one drawn larger
     }
 }
 
-test "a picture that lands at two sizes in one draw is kept as it is" {
+test "a picture that lands at two sizes in one draw is kept at each, and drawn the same again" {
     provide { std.sys.Host } {
         let content = "q 11 0 0 9 3 4 cm /P Do Q q 13 0 0 12 20 20 cm /P Do Q q 11 0 0 9 23 4 cm /P Do Q"
         let p = Pdf.open(page_pdf_with("40", "40", content, "/XObject << /P 5 0 R >>", [ramp_image()]))?
         let cache = Cache.new()
         let first = render_page(mut p, mut cache, 0, 1.0)?
-        let .Some(kept) = cache.images.lookup(5) else { assert false; return }
-        assert !kept.sized && kept.full && kept.img.w == 16 && kept.img.h == 16
+        assert cache.images.len() == 2 && cache.images.lookup(plain_key(5, 1)).is_none()
+        let .Some(small) = cache.images.lookup(sized_key(5, 11, 9, false)) else { assert false; return }
+        let .Some(large) = cache.images.lookup(sized_key(5, 13, 12, false)) else { assert false; return }
+        assert small.sized && !small.full && large.sized && large.img.w == 13 && large.img.h == 12
         assert first.row(30)[5] != 0xFFFFFFFFu32 && first.row(12)[25] != 0xFFFFFFFFu32 && first.row(30)[28] != 0xFFFFFFFFu32
+        // The third is the first moved twenty pixels to the right.
+        for j in 27..36u64 { for i in 3..14u64 { assert first.row(j)[i + 20] == first.row(j)[i] } }
         let again = render_page(mut p, mut cache, 0, 1.0)?
-        for j in 0..40u64 {
-            for i in 0..40u64 {
-                for c in [0u32, 8, 16] {
-                    let x = again.row(j)[i] >> c & 255
-                    let y = first.row(j)[i] >> c & 255
-                    assert x <= y + 3 && y <= x + 3
-                }
-            }
+        for j in 0..40u64 { assert again.row(j) == first.row(j) }
+        // Nine sizes that fit, then one more and the picture's own: the first eight are kept at their size, the
+        // ninth is kept whole, and from then on the whole one serves (copied at its own size).
+        let many = ""
+        let sizes = [9u64, 10, 11, 12, 13, 14, 15, 17, 18, 19, 16]
+        for k in 0..sizes.len() { many.push("q ${sizes[k]} 0 0 ${sizes[k]} ${k * 20} ${(k % 2) * 20} cm /P Do Q ") }
+        let p = Pdf.open(page_pdf_with("240", "40", many, "/XObject << /P 5 0 R >>", [ramp_image()]))?
+        let cache = Cache.new()
+        let first = render_page(mut p, mut cache, 0, 1.0)?
+        assert first.stats.images == 0 && first.stats.drawn == 11
+        let held: u64 = 0
+        for k in 0..11i32 { if cache.images.lookup(sized_key(5, 9 + k, 9 + k, false)) is .Some(_) { held |= 1u64 << k.to_u32() } }
+        if cache.images.lookup(plain_key(5, 1)) is .Some(_) { held |= 1u64 << 11 }
+        assert held == 0x97F
+        assert cache.images.len() == 9
+        let again = render_page(mut p, mut cache, 0, 1.0)?
+        for j in 0..40u64 { assert again.row(j) == first.row(j) }
+    }
+}
+
+test "a picture drawn twice at landings a pixel apart is fitted to each, and is the same on every visit" {
+    provide { std.sys.Host } {
+        // Ten pixels wide, then eleven: the second starts seven tenths into a pixel.
+        let one = "q 9.6 0 0 9.6 30.7 18 cm /P Do Q"
+        let both = "q 9.6 0 0 9.6 10.3 18 cm /P Do Q $one"
+        let p = Pdf.open(page_pdf_with("50", "30", both, "/XObject << /P 5 0 R >>", [ramp_image()]))?
+        let cache = Cache.new()
+        let first = render_page(mut p, mut cache, 0, 1.0)?
+        assert cache.images.len() == 2
+        assert cache.images.lookup(sized_key(5, 10, 10, false)) is .Some(_) && cache.images.lookup(sized_key(5, 11, 10, false)) is .Some(_)
+        for _ in 0..2 {
+            let again = render_page(mut p, mut cache, 0, 1.0)?
+            for j in 0..30u64 { assert again.row(j) == first.row(j) }
         }
+        // The second is what a page with it alone draws.
+        let q = Pdf.open(page_pdf_with("50", "30", one, "/XObject << /P 5 0 R >>", [ramp_image()]))?
+        let alone = render_page(mut q, mut Cache.new(), 0, 1.0)?
+        for j in 0..30u64 { for i in 25..50u64 { assert alone.row(j)[i] == first.row(j)[i] } }
     }
 }
 
@@ -273,17 +307,17 @@ test "pictures are let go oldest first, and all of them once the store is full o
     let c = Cache.new()
     for num in 1..4u32 {
         let img = c.store.image_of(2, 2, ras.OPAQUE, Vec.filled(4, 0xFF00_0000u32))
-        c.keep(num, Kept { img, full: true, fill: 0 })
+        c.keep(plain_key(num, 1), Kept { img, full: true, fill: 0 })
         c.image_slots += 1
     }
     c.trim()
     assert c.images.len() == 3 && c.image_px == 12
     // One kept again is as new as that: the second is now the oldest.
-    c.keep(1, Kept { img: c.store.image_of(2, 2, ras.OPAQUE, Vec.filled(4, 0xFF00_0000u32)), full: true, fill: 0 })
+    c.keep(plain_key(1, 1), Kept { img: c.store.image_of(2, 2, ras.OPAQUE, Vec.filled(4, 0xFF00_0000u32)), full: true, fill: 0 })
     assert c.images.len() == 3 && c.image_px == 12
     c.image_px = KEPT_PIXELS + 3
     c.trim()
-    assert c.images.len() == 2 && c.images.lookup(2u32).is_none() && c.image_px == KEPT_PIXELS - 1
+    assert c.images.len() == 2 && c.images.lookup(plain_key(2, 1)).is_none() && c.image_px == KEPT_PIXELS - 1
     c.image_slots = 20_001
     c.trim()
     assert c.images.len() == 0 && c.image_px == 0 && c.image_slots == 0
@@ -345,7 +379,7 @@ test "a picture drawn at another size is made from the one decoded before" {
         let p = Pdf.open(page_pdf_with("200", "200", "q 120 0 0 120 40 40 cm /P Do Q", "/XObject << /P 5 0 R >>", [wide_ramp()]))?
         let cache = Cache.new()
         let _ = render_page(mut p, mut cache, 0, 1.0)?
-        let .Some(kept) = cache.images.lookup(5) else { assert false; return }
+        let .Some(kept) = cache.images.lookup(sized_key(5, 120, 120, false)) else { assert false; return }
         assert kept.sized && kept.img.w == 120 && kept.img.h == 120
         assert cache.sources.len() == 1 && cache.sources.contains(source_key(5, 1)) && cache.source_px == 192 * 192
         // Larger and smaller with the same reduction: the same pixels as a first draw at that size.
@@ -405,7 +439,7 @@ test "a picture decoded with less detail serves a size just below it" {
         assert cache.sources.len() == 1 && cache.sources.contains(source_key(5, 2))
         let warm = render_page(mut p, mut cache, 0, 0.5)?
         assert cache.sources.len() == 1 && cache.sources.contains(source_key(5, 2)) && cache.source_px == 96 * 96
-        let .Some(kept) = cache.images.lookup(5) else { assert false; return }
+        let .Some(kept) = cache.images.lookup(sized_key(5, 60, 60, false)) else { assert false; return }
         assert kept.sized && kept.img.w == 60 && kept.img.h == 60
         let cold = Cache.new()
         let fresh = render_page(mut p, mut cold, 0, 0.5)?
@@ -759,8 +793,8 @@ test "an ink has the colours its table gives, in fills, shadings and pictures" {
 
 test "what a page asks for and does not get is counted, one kind beside another" {
     provide { std.sys.Host } {
-        // A tile to fill with, which is left out.
-        let tile = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >> /Length 12 >>\nstream\n0 0 2 2 re f\nendstream"
+        // A tile with no content to draw, which is left out.
+        let tile = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >> >>"
         let p = Pdf.open(page_pdf_with("20", "20", "/Pattern cs /T scn 0 0 20 20 re f", "/Pattern << /T 5 0 R >>", [tile]))?
         let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
         assert shot.stats.gaps() == GAP_TILING && shot.stats.counts()[0] == 1
@@ -821,5 +855,145 @@ test "colours with a profile are shown as the profile says: fills, samples, a ta
             let got = (v >> sh) & 255
             assert got + 1 >= want && got <= want + 1
         }
+    }
+}
+
+/// How many pixels of a page are `color`, red, green and blue bytes.
+priv fn pixels_of(shot: Shot, color: u32) -> u64 {
+    let n: u64 = 0
+    for j in 0..shot.h.to_u64() {
+        for px in shot.row(j) { if px & 0xffffff == color { n += 1 } }
+    }
+    n
+}
+
+priv fn tile_pdf(cell: str, content: str, more: str) -> Vec<u8> {
+    let tile = stream_of("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >>", std.bytes.of_str(cell))
+    page_pdf_of("20", "20", std.bytes.of_str(content), "/Pattern << /T 5 0 R >> $more", [tile])
+}
+
+test "a tiling pattern is drawn once and copied at each step, in the colours of its cell" {
+    provide { std.sys.Host } {
+        // Red squares of two by two at the corner of every cell of four by four, over the page.
+        let p = Pdf.open(tile_pdf("1 0 0 rg 0 0 2 2 re f", "/Pattern cs /T scn 0 0 20 20 re f", ""))?
+        let cache = Cache.new()
+        let first = render_page(mut p, mut cache, 0, 1.0)?
+        assert first.stats.gaps() == 0
+        assert pixels_of(first, 0x0000ff) == 100
+        let bottom = first.row(19)
+        assert bottom[0] & 0xffffff == 0x0000ff && bottom[1] & 0xffffff == 0x0000ff && bottom[2] & 0xffffff == 0xffffff && bottom[4] & 0xffffff == 0x0000ff
+        assert first.row(18)[16] & 0xffffff == 0x0000ff && first.row(17)[16] & 0xffffff == 0xffffff
+        // The fill's own bounds cut the copies: of the squares at 4 and 8, only what lies within 5 to 11 is drawn.
+        let p = Pdf.open(tile_pdf("1 0 0 rg 0 0 2 2 re f", "/Pattern cs /T scn 5 5 6 6 re f", ""))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert pixels_of(shot, 0x0000ff) == 9 && shot.row(14)[5] & 0xffffff == 0x0000ff && shot.row(15)[5] & 0xffffff == 0xffffff && shot.row(14)[4] & 0xffffff == 0xffffff
+        // Drawn the same again with the cache of the first page, and at twice the size with the cell twice as large.
+        let again = render_page(mut p, mut cache, 0, 1.0)?
+        assert pixels_of(again, 0x0000ff) == 9 && again.row(14)[5] & 0xffffff == 0x0000ff
+        let p = Pdf.open(tile_pdf("1 0 0 rg 0 0 2 2 re f", "/Pattern cs /T scn 0 0 20 20 re f", ""))?
+        let big = render_page(mut p, mut Cache.new(), 0, 2.0)?
+        assert pixels_of(big, 0x0000ff) == 400 && big.row(39)[3] & 0xffffff == 0x0000ff && big.row(39)[4] & 0xffffff == 0xffffff
+    }
+}
+
+test "a tiling pattern that falls on the area once is run where it lands, through its matrix" {
+    provide { std.sys.Host } {
+        // A cell of twenty around its origin, moved to the middle of the page: a blue square of ten in the middle.
+        let tile = stream_of("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [-10 -10 10 10] /XStep 20 /YStep 20 /Matrix [1 0 0 1 10 10] /Resources << >>", std.bytes.of_str("0 0 1 rg -5 -5 10 10 re f"))
+        let p = Pdf.open(page_pdf_of("20", "20", std.bytes.of_str("/Pattern cs /T scn 0 0 20 20 re f"), "/Pattern << /T 5 0 R >>", [tile]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == 0
+        assert pixels_of(shot, 0xff0000) == 100
+        assert shot.row(5)[5] & 0xffffff == 0xff0000 && shot.row(14)[14] & 0xffffff == 0xff0000
+        assert shot.row(4)[5] & 0xffffff == 0xffffff && shot.row(5)[15] & 0xffffff == 0xffffff
+        // The cell is not cut to its box when run where it lands, as mupdf does not cut it.
+        let tile = stream_of("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 20 /YStep 20 /Resources << >>", std.bytes.of_str("0 0 1 rg 0 0 4 4 re f"))
+        let p = Pdf.open(page_pdf_of("20", "20", std.bytes.of_str("/Pattern cs /T scn 0 0 20 20 re f"), "/Pattern << /T 5 0 R >>", [tile]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert pixels_of(shot, 0xff0000) == 16
+        // What one cell sets is not carried into the next: the second cell, run after the first set blue, is black too.
+        let tile = stream_of("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [-10 -10 10 10] /XStep 20 /YStep 20 /Matrix [1 0 0 1 5 10] /Resources << >>", std.bytes.of_str("-10 -10 20 20 re f 0 0 1 rg"))
+        let p = Pdf.open(page_pdf_of("20", "20", std.bytes.of_str("/Pattern cs /T scn 0 0 20 20 re f"), "/Pattern << /T 5 0 R >>", [tile]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert pixels_of(shot, 0) == 400 && pixels_of(shot, 0xff0000) == 0
+    }
+}
+
+test "an uncoloured tiling pattern takes the colour given with it and ignores its own" {
+    provide { std.sys.Host } {
+        let tile = stream_of("/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >>", std.bytes.of_str("0 0 1 rg 0 0 2 2 re f 1 0 0 RG 1 w 1 2.5 m 3 2.5 l S"))
+        let p = Pdf.open(page_pdf_of("20", "20", std.bytes.of_str("/PC cs 0 1 0 /T scn 0 0 20 20 re f"), "/Pattern << /T 5 0 R >> /ColorSpace << /PC [/Pattern /DeviceRGB] >>", [tile]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == 0
+        // The squares and the strokes are both green: nothing blue or red.
+        assert pixels_of(shot, 0x00ff00) == 150 && pixels_of(shot, 0xff0000) == 0 && pixels_of(shot, 0x0000ff) == 0
+        assert shot.row(19)[0] & 0xffffff == 0x00ff00 && shot.row(17)[1] & 0xffffff == 0x00ff00 && shot.row(17)[3] & 0xffffff == 0xffffff
+    }
+}
+
+test "pattern space inside a form is the form's space" {
+    provide { std.sys.Host } {
+        // The form moves its content right by one: the squares move with it.
+        let tile = stream_of("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >>", std.bytes.of_str("1 0 0 rg 0 0 2 2 re f"))
+        let form = stream_of("/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Matrix [1 0 0 1 1 0] /Resources << /Pattern << /T 5 0 R >> >>", std.bytes.of_str("/Pattern cs /T scn 0 0 20 20 re f"))
+        let p = Pdf.open(page_pdf_of("20", "20", std.bytes.of_str("/Fx Do"), "/XObject << /Fx 6 0 R >>", [tile, form]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        let bottom = shot.row(19)
+        assert bottom[0] & 0xffffff == 0xffffff && bottom[1] & 0xffffff == 0x0000ff && bottom[2] & 0xffffff == 0x0000ff && bottom[3] & 0xffffff == 0xffffff && bottom[5] & 0xffffff == 0x0000ff
+        // A shading pattern in the form is anchored the same way: red to blue across the form, so a pixel's colour
+        // moves right with the form.
+        let shade = "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 20 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >> >>"
+        let form = stream_of("/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Matrix [1 0 0 1 10 0] /Resources << /Pattern << /S 5 0 R >> >>", std.bytes.of_str("/Pattern cs /S scn 0 0 20 20 re f"))
+        let p = Pdf.open(page_pdf_of("20", "20", std.bytes.of_str("/Fx Do"), "/XObject << /Fx 6 0 R >>", [std.bytes.of_str(shade), form]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        let at = shot.row(10)[10]
+        assert (at & 255) > 230 && ((at >> 16) & 255) < 40
+    }
+}
+
+test "text filled with a tiling pattern is filled with it, glyph by glyph" {
+    provide { std.sys.Host } {
+        let program = std.text.from_utf8_lossy(t1_make("", 4, true, [("A", t1_square(5))]))
+        let tile = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >> /Length 21 >>\nstream\n1 0 0 rg 0 0 2 2 re f\nendstream"
+        let objs: Vec<str> = [
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Sq /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 65 /Widths [100] /FontDescriptor 6 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Sq /Flags 32 /FontFile 7 0 R >>",
+            "<< /Length ${program.len()} >>\nstream\n$program\nendstream",
+            tile,
+        ]
+        let text = "BT /F 1 Tf 4000 0 0 4000 10 30 Tm (A) Tj ET"
+        let p = Pdf.open(page_pdf_with("100", "100", text, "/Font << /F 5 0 R >>", objs))?
+        let plain = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        let black = pixels_of(plain, 0)
+        assert black > 100
+        let p = Pdf.open(page_pdf_with("100", "100", "/Pattern cs /T scn $text", "/Font << /F 5 0 R >> /Pattern << /T 8 0 R >>", objs))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == 0
+        let red = pixels_of(shot, 0x0000ff)
+        // A quarter of the glyph, give or take its edges; nothing black.
+        assert red * 5 > black && red * 3 < black && pixels_of(shot, 0) == 0
+    }
+}
+
+test "a stroke with a pattern is drawn with the pattern, held to the stroke" {
+    provide { std.sys.Host } {
+        // A band four wide across the middle, with the red squares of the cells that fall in it.
+        let p = Pdf.open(tile_pdf("1 0 0 rg 0 0 2 2 re f", "/Pattern CS /T SCN 4 w 0 10 m 20 10 l S", ""))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert shot.stats.gaps() == 0
+        assert pixels_of(shot, 0x0000ff) == 20 && shot.row(11)[0] & 0xffffff == 0x0000ff && shot.row(7)[0] & 0xffffff == 0xffffff && shot.row(13)[0] & 0xffffff == 0xffffff
+        // An uncoloured one takes the colour given with the name, and leaves the fill colour alone.
+        let tile = stream_of("/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /Resources << >>", std.bytes.of_str("0 0 2 2 re f"))
+        let p = Pdf.open(page_pdf_of("20", "20", std.bytes.of_str("/PC CS 0 1 0 /T SCN 4 w 0 10 m 20 10 l S 0 0 2 2 re f"), "/Pattern << /T 5 0 R >> /ColorSpace << /PC [/Pattern /DeviceRGB] >>", [tile]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        assert pixels_of(shot, 0x00ff00) == 20 && pixels_of(shot, 0) == 4
+        // A shading pattern: red at the left of the band, blue at its right, nothing outside it.
+        let shade = "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 20 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >> >>"
+        let p = Pdf.open(page_pdf_with("20", "20", "/Pattern CS /S SCN 4 w 0 10 m 20 10 l S", "/Pattern << /S 5 0 R >>", [shade]))?
+        let shot = render_page(mut p, mut Cache.new(), 0, 1.0)?
+        let left = shot.row(10)[1]
+        let right = shot.row(10)[18]
+        assert (left & 255) > 200 && ((left >> 16) & 255) < 60 && (right & 255) < 60 && ((right >> 16) & 255) > 200
+        assert shot.row(7)[10] & 0xffffff == 0xffffff && shot.row(13)[10] & 0xffffff == 0xffffff
     }
 }

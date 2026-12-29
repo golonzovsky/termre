@@ -141,6 +141,10 @@ pub fn colorspace(mut p: Pdf, res: Option<pdf.ObjId>, id: pdf.ObjId, depth: u64)
         }
         return out
     }
+    // A pattern space over another: the colour given with an uncoloured pattern is in that one.
+    if nm == "Pattern" && items.len() > 1 && depth < 4 {
+        if p.resolve(items[1])? is .Some(under) { return colorspace(mut p, res, under, depth + 1)? }
+    }
     if nm == "Lab" { return cs_simple(5) }
     let k = cs_by_name(nm)
     cs_simple(if k >= 0 { k.to_u8() } else { 0 })
